@@ -2,15 +2,15 @@
 """
 Configure Pepper Robot & Chest Tablet Wi-Fi via SSH (ALConnectionManager + ALTabletService)
 Usage:
-  python set_pepper_wifi.py --scan
-  python set_pepper_wifi.py --connect "laurea-visitor" "wlanv1s1tor"
+  python set_pepper_wifi.py --scan [--ip 192.168.0.118]
+  python set_pepper_wifi.py --connect "laurea-visitor" "wlanv1s1tor" [--ip 192.168.0.118]
 """
 
 import sys
 import time
 import paramiko
 
-PEPPER_SSH_IP = "192.168.0.118"
+DEFAULT_PEPPER_IP = "192.168.0.118"
 PEPPER_USER   = "nao"
 PEPPER_PASS   = "Dll#2025"
 
@@ -106,10 +106,15 @@ elif mode == "connect":
         except Exception as e:
             log("{} note: {}".format(fn_name, e))
 
-    # 3. Disconnect old service if different, then connect to target service
+    # 3. Disconnect old service if different (and disable AutoConnect on laurea-visitor if switching away)
     if current_online and current_online.get("ServiceId") != sid:
         try:
             old_sid = current_online.get("ServiceId")
+            if str(current_online.get("Name") or "").lower() == "laurea-visitor":
+                try:
+                    cm.setServiceConfiguration([["ServiceId", old_sid], ["AutoConnect", False]])
+                except Exception:
+                    pass
             log("Disconnecting from current Wi-Fi: {} ({})".format(current_online.get("Name"), old_sid))
             cm.disconnect(old_sid)
             time.sleep(1.5)
@@ -180,20 +185,28 @@ elif mode == "connect":
 
 
 def main():
+    args = list(sys.argv[1:])
+    pepper_ip = DEFAULT_PEPPER_IP
+    if "--ip" in args:
+        idx = args.index("--ip")
+        if idx + 1 < len(args):
+            pepper_ip = args[idx + 1]
+            del args[idx:idx + 2]
+
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    ssh.connect(PEPPER_SSH_IP, username=PEPPER_USER, password=PEPPER_PASS, timeout=10)
+    ssh.connect(pepper_ip, username=PEPPER_USER, password=PEPPER_PASS, timeout=10)
 
     sftp = ssh.open_sftp()
     with sftp.open("/home/nao/Laurimate/wifi_helper.py", "wb") as f:
         f.write(REMOTE_WIFI_HELPER.replace("\r\n", "\n").encode("utf-8"))
     sftp.close()
 
-    if len(sys.argv) >= 4 and sys.argv[1] == "--connect":
-        ssid = sys.argv[2]
-        pw = sys.argv[3]
-        print("Triggering Wi-Fi switch on Pepper to SSID '{}'...".format(ssid))
-        print("(Note: Once Pepper disconnects from 192.168.0.118 to join '{}', Pepper will speak its new IP address out loud!)".format(ssid))
+    if len(args) >= 3 and args[0] == "--connect":
+        ssid = args[1]
+        pw = args[2]
+        print("Triggering Wi-Fi switch on Pepper ({}) to SSID '{}'...".format(pepper_ip, ssid))
+        print("(Note: Once Pepper disconnects from {} to join '{}', Pepper will speak its new IP address out loud!)".format(pepper_ip, ssid))
         cmd = 'setsid python2.7 /home/nao/Laurimate/wifi_helper.py connect "{}" "{}" </dev/null >/home/nao/Laurimate/wifi_switch.out 2>&1 & sleep 2 && cat /home/nao/Laurimate/wifi_switch.out'.format(ssid, pw)
     else:
         cmd = "python2.7 /home/nao/Laurimate/wifi_helper.py scan"

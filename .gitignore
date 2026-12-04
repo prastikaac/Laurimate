@@ -65,6 +65,9 @@ node_modules/
 # dotenv environment variables file
 .env
 groq_key.txt
+gemini_key.txt
+google_stt_key.txt
+api_keys.json
 *.key
 
 # Python artifacts

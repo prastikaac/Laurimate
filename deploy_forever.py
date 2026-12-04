@@ -65,6 +65,10 @@ def main():
         ("finnish_words.json", True),
         ("campus_faq.json", False),
         ("ansdatabase.json", False),
+        ("api_keys.json", True),
+        ("groq_key.txt", True),
+        ("gemini_key.txt", True),
+        ("google_stt_key.txt", True),
     ]
     for fname, is_text in main_files:
         lpath = os.path.join(BASE_DIR, fname)

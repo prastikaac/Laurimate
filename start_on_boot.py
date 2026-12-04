@@ -35,6 +35,19 @@ def log(msg):
         pass
 
 
+def rotate_log_if_needed(max_bytes=2097152, keep_bytes=262144):
+    """Keep laurimate_boot.log bounded so Pepper's onboard storage never fills up."""
+    try:
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > max_bytes:
+            with open(LOG_FILE, "rb") as f:
+                f.seek(-keep_bytes, os.SEEK_END)
+                tail = f.read()
+            with open(LOG_FILE, "wb") as f:
+                f.write("[BootLauncher] --- log rotated ---\n" + tail)
+    except Exception:
+        pass
+
+
 def acquire_single_instance_lock():
     """Bind a local loopback socket so only one boot watchdog ever runs at a time."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -156,11 +169,20 @@ def main():
         return
 
     log("=== Pepper Boot Sequence Started ===")
+    # Clear any stale Kids Mode flag left over from a sudden power-off before boot
+    try:
+        if os.path.exists(KIDS_FLAG):
+            os.remove(KIDS_FLAG)
+            log("Cleared stale Kids Mode flag on startup.")
+    except Exception:
+        pass
+
     # On fresh boot, wait for NAOqi and ALTabletService
     wait_for_naoqi_services()
 
     # Supervise pepper_main.py forever (pauses automatically while Kids Mode is active)
     while True:
+        rotate_log_if_needed()
         if os.path.exists(KIDS_FLAG):
             # Kids Mode is currently active — keep pepper_main.py stopped so it doesn't interfere
             if is_pepper_main_running():
@@ -171,6 +193,7 @@ def main():
 
         if not is_pepper_main_running():
             log("Launching main Pepper system: pepper_main.py")
+            log_fp = None
             try:
                 log_fp = open(LOG_FILE, "a")
                 proc = subprocess.Popen(
@@ -184,6 +207,12 @@ def main():
                 log("pepper_main.py exited with code {}. Restarting in 5s...".format(proc.returncode))
             except Exception as e:
                 log("Error running pepper_main.py: {}".format(e))
+            finally:
+                if log_fp is not None:
+                    try:
+                        log_fp.close()
+                    except Exception:
+                        pass
         time.sleep(5.0)
 
 

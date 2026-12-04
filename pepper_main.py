@@ -3,20 +3,20 @@
 Laurimate - Campus Assistant Robot
 SoftBank Pepper | NAOqi | Python 2.7
 
+Runs 100% on Pepper: only the robot + its internet connection are needed
+(no laptop). Launched at every power-on by start_on_boot.py (autoload.ini).
+
 Features:
-  1. Smooth VAD Listening:
-     - 1.0s pre-roll ring buffer (first word never lost)
-     - Adaptive noise floor (adapts to robot head fan noise)
-     - Clean silence cutoff (0.85s)
-     - Auto mic muting while Pepper speaks
-  2. Single-Shot Speech-to-Text:
-     - Google Cloud STT in 1 clean request (English & Finnish)
-  3. AI Answering on Pepper (No Laptop Required):
-     - Groq API (Llama 3.3 70B / 8B — 14,400 free requests/day, ~250ms speed)
-     - Live Weather in Leppävaara, Espoo (Open-Meteo, 100% free, no key needed)
-     - Live Finnish Date & Time
-     - Grounded in 1,650 campus Q&As from campus.json
-     - Zero cost, runs directly on Pepper
+  1. 4-microphone listening with echo-aware instant barge-in:
+       - Pepper's own voice never cuts its answer off
+       - a person talking to Pepper interrupts it immediately
+       - short listening gaps between sentences catch normal-volume voices
+  2. Google Cloud Speech-to-Text (English & Finnish)
+  3. Conversational AI (Groq / Gemini / Firebase fallback) that uses
+     campus.json as its knowledge and answers in natural spoken language
+  4. Sound localization: head and body turn toward the person speaking
+  5. Voice commands: turn around / left / right, spin, face me, dance,
+     wave, bow, stop / leave it, kids mode
 """
 
 import sys
@@ -34,6 +34,9 @@ import wave
 import StringIO
 import Queue
 import subprocess
+import math
+import array
+import urllib
 
 for _p in ["/opt/aldebaran/lib/python2.7/site-packages", "/usr/lib/python2.7/site-packages"]:
     if os.path.exists(_p) and _p not in sys.path:
@@ -56,60 +59,118 @@ def to_utf8(val):
         return val.encode("utf-8")
     return str(val)
 
+def _to_unicode(val):
+    if val is None:
+        return u""
+    if isinstance(val, unicode):
+        return val
+    return str(val).decode("utf-8", "ignore")
+
 # ------------------------------------------------------------------
 # Configuration
 # ------------------------------------------------------------------
 PEPPER_IP         = "127.0.0.1" if os.path.exists("/home/nao") else "192.168.0.118"
 PEPPER_PORT       = 9559
+LAURIMATE_DIR     = os.path.dirname(os.path.abspath(__file__))
+KIDS_FLAG         = "/tmp/laurimate_kids_webview_v6.flag"
 TABLET_URL_BASE   = "http://198.18.0.1/apps/laurimate-1e47c7/index.html"
 FIREBASE_URL      = "https://chatwithgemini-wfqmz3bdja-uc.a.run.app"
-GOOGLE_STT_KEY    = "AIzaSyBf23uxEGc9upLpirqrdtnfUPKD5um5sDY"
 
-# --- GROQ API (100% Free, runs directly on Pepper, ~200ms latency) ---
-def _load_groq_key():
-    env_k = os.environ.get("GROQ_API_KEY", "").strip()
-    if env_k:
-        return env_k
-    cand_paths = [
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "groq_key.txt"),
-        "groq_key.txt",
-        "/home/nao/Laurimate/groq_key.txt"
-    ]
-    for p in cand_paths:
+# ------------------------------------------------------------------
+# API keys live ON THE ROBOT (never in git):
+#   /home/nao/Laurimate/api_keys.json   {"groq_api_key": "...", "gemini_api_key": "..."}
+#   or /home/nao/Laurimate/groq_key.txt and /home/nao/Laurimate/gemini_key.txt
+#   or environment variables GROQ_API_KEY / GEMINI_API_KEY
+# ------------------------------------------------------------------
+_KEY_DIRS = [LAURIMATE_DIR, "/home/nao/Laurimate", os.getcwd()]
+
+
+def _load_api_config():
+    for d in _KEY_DIRS:
+        p = os.path.join(d, "api_keys.json")
+        if os.path.exists(p):
+            try:
+                with open(p, "r") as f:
+                    cfg = json.load(f)
+                if isinstance(cfg, dict):
+                    return cfg
+            except Exception as e:
+                print("[Laurimate] api_keys.json read note: {}".format(e))
+    return {}
+
+
+API_CONFIG = _load_api_config()
+
+
+def _load_key(cfg_name, env_name, txt_name):
+    val = os.environ.get(env_name, "").strip()
+    if val:
+        return val
+    val = to_utf8(API_CONFIG.get(cfg_name, "")).strip()
+    if val:
+        return val
+    for d in _KEY_DIRS:
+        p = os.path.join(d, txt_name)
         if os.path.exists(p):
             try:
                 with open(p, "r") as f:
                     k = f.read().strip()
-                    if k:
-                        return k
+                if k:
+                    return k
             except Exception:
                 pass
     return ""
 
-GROQ_API_KEY      = _load_groq_key()
-GROQ_MODEL        = "openai/gpt-oss-120b"
 
-# --- GEMINI API (Optional alternative from https://aistudio.google.com/apikey) ---
-GEMINI_API_KEY    = ""
+GROQ_API_KEY      = _load_key("groq_api_key", "GROQ_API_KEY", "groq_key.txt")
+GEMINI_API_KEY    = _load_key("gemini_api_key", "GEMINI_API_KEY", "gemini_key.txt")
+GOOGLE_STT_KEY    = _load_key("google_stt_key", "GOOGLE_STT_KEY", "google_stt_key.txt") or "AIzaSyBf23uxEGc9upLpirqrdtnfUPKD5um5sDY"
 
-SAMPLE_RATE         = 16000     # 16 kHz front mic
-AUDIO_CHANNEL       = 3         # 3 = Front microphone on Pepper's head
-PREROLL_SECONDS     = 1.0       # Retain 1.0s audio before speech trigger
-START_THRESHOLD_S   = 0.16      # Speech must sustain 160ms to start listening
-SILENCE_TIMEOUT_S   = 1.45      # Wait 1.45s of silence so the user can speak their WHOLE question without being cut off mid-sentence
-MIN_SPEECH_SEC      = 0.50      # Ignore short 1-syllable noise bursts shorter than 500ms
+# Fast, natural chat models (first one that works is used)
+GROQ_MODELS       = API_CONFIG.get("groq_models") or ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+GROQ_MODEL        = GROQ_MODELS[0]
+_GEMINI_SINGLE    = to_utf8(API_CONFIG.get("gemini_model") or "").strip()
+GEMINI_MODELS     = API_CONFIG.get("gemini_models") or ([_GEMINI_SINGLE] if _GEMINI_SINGLE else ["gemini-3.5-flash-lite", "gemini-2.5-flash"])
+GEMINI_MODEL      = GEMINI_MODELS[0]
+AI_PROVIDER_ORDER = API_CONFIG.get("provider_order") or ["groq", "gemini", "firebase"]
+
+# ------------------------------------------------------------------
+# Audio / listening
+# ------------------------------------------------------------------
+SAMPLE_RATE         = 16000     # Rate of the audio sent to Google STT
+USE_MULTICHANNEL    = bool(API_CONFIG.get("use_multichannel", True))
+MULTI_RATE          = 48000     # NAOqi delivers all 4 head mics only at 48 kHz
+MONO_CHANNEL_ENUM   = 3         # Fallback: front microphone only (16 kHz)
+STT_CHANNEL_INDEX   = 2         # Interleaved order: Left, Right, Front, Rear -> Front
+PREROLL_SECONDS     = 1.0       # Audio kept from before the speech trigger (first word never lost)
+START_THRESHOLD_S   = 0.16      # Speech must sustain 160 ms to start listening
+SILENCE_TIMEOUT_S   = 1.25      # Silence that ends a question
+MIN_SPEECH_SEC      = 0.45      # Ignore short noise bursts
+MIN_BARGE_SPEECH_S  = 0.20      # Shorter minimum for interruptions ("stop!")
 MAX_RECORD_SEC      = 16.0      # Safety cutoff for long questions
-IDLE_SESSION_SEC    = 60.0      # Return to welcome screen after 60s inactivity
+IDLE_SESSION_SEC    = 60.0      # Return to welcome screen after 60 s inactivity
+TTS_VOLUME          = 0.72
 
-# Smart Barge-In (Mid-Answer Interruption) Settings:
-# From live Pepper mic logs:
-#   - Pepper's own TTS voice averages ~3500-7500 RMS (with brief 1-frame syllable peaks ~8500 RMS)
-#   - A human interrupting Pepper while TTS plays produces sustained ~9200-12000+ RMS
-# Setting BARGE_IN_MIN_RMS = 8800.0 with 0.36s sustain lets Pepper finish answers smoothly
-# while interrupting immediately when a person talks over Pepper.
-BARGE_IN_SUSTAIN_S  = 0.36      # 360ms sustained voice above threshold to interrupt Pepper mid-answer
-BARGE_IN_MIN_RMS    = 8800.0    # Sweet-spot threshold measured from Pepper's head mic logs
-BARGE_IN_GRACE_S    = 0.55      # Initial 550ms grace window at start of TTS answer
+# Barge-in (interrupting Pepper while it speaks)
+#  - Pepper learns the loudness (and 4-mic "fingerprint") of its OWN voice while speaking.
+#  - It only stops when a voice is clearly louder than its own voice, or when the
+#    4-mic fingerprint shows the sound comes from outside (a person), sustained.
+#  - Between sentences Pepper pauses briefly and listens at normal sensitivity.
+BARGE_IN_SUSTAIN_S   = 0.30     # Sustained voice needed to interrupt
+BARGE_IN_MIN_RMS     = 8800.0   # Absolute floor (measured from Pepper's head mic logs)
+BARGE_ENERGY_MARGIN  = 1.25     # x loudest learned TTS echo
+BARGE_SIG_MIN_DIST   = 0.20     # Minimum 4-mic fingerprint difference from Pepper's own voice
+BARGE_WARMUP_S       = 0.25     # After TTS audio starts, only learn (no interrupt)
+GAP_LISTEN_S         = 0.16     # Listening pause between spoken sentences
+GAP_CONFIRM_MAX_S    = 0.65     # Extend the pause while a voice is starting
+GAP_TAIL_IGNORE_S    = 0.08     # Ignore TTS reverberation tail at the start of a pause
+
+# Sound localization (turn toward the person speaking)
+TRACK_MIN_CONFIDENCE = 0.45
+TRACK_HEAD_DEADBAND  = 0.10     # rad; motors stay still once aligned
+TRACK_BODY_TURN_RAD  = 0.42     # rad (~29 deg); beyond this the whole body turns
+TRACK_BODY_COOLDOWN  = 2.5      # s between body turns
+HEAD_NEUTRAL_PITCH   = -0.18    # slightly up, toward a standing person's face
 
 # ------------------------------------------------------------------
 # Natural Hand Signs & Gestures Library (Categorized by Meaning)
@@ -243,6 +304,9 @@ STOP_WORDS = set([
     "have", "has", "had", "having", "need", "want", "like", "know", "think", "find", "give",
     "tell", "show", "please", "thanks", "thank", "hey", "hi", "hello", "mate", "uh", "um", "oh", "well", "ok", "okay",
     "right", "now", "today", "currently", "just", "really", "very", "much", "many", "some", "any", "more", "also",
+    "far", "away", "long", "big", "small", "good", "bad", "best", "better", "thing", "things",
+    "something", "anything", "everything", "someone", "anyone", "explain", "mean", "meaning", "use", "used", "using",
+    "simple", "word", "words",
     "laurimate",
     "mitä", "missä", "milloin", "miten", "kuka", "miksi", "onko", "se", "ja", "ole", "on", "voitko", "kerro", "minulle"
 ])
@@ -256,14 +320,18 @@ LaurimateAudioInstance = None
 
 cached_weather_str = ""
 last_weather_fetch = 0.0
+_last_weather_attempt = 0.0
 
 def get_live_weather():
     """Fetches real-time weather in Leppävaara, Espoo via Open-Meteo (No API key needed)."""
-    global cached_weather_str, last_weather_fetch
+    global cached_weather_str, last_weather_fetch, _last_weather_attempt
     now_ts = time.time()
     # Cache weather for 10 minutes to be fast and gentle on network
     if cached_weather_str and (now_ts - last_weather_fetch) < 600.0:
         return cached_weather_str
+    if (now_ts - _last_weather_attempt) < 60.0:
+        return cached_weather_str or "currently unavailable"
+    _last_weather_attempt = now_ts
 
     try:
         cmd = ["curl", "-s", "--max-time", "4", "http://api.open-meteo.com/v1/forecast?latitude=60.2185&longitude=24.8126&current_weather=true"]
@@ -289,7 +357,7 @@ def get_live_weather():
         return weather_desc
     except Exception as e:
         print("[Laurimate] Weather fetch note: {}".format(e))
-        return cached_weather_str or "around 4 degrees Celsius and clear"
+        return cached_weather_str or "currently unavailable"
 
 
 def _helsinki_from_utc(utc):
@@ -310,6 +378,7 @@ def _helsinki_from_utc(utc):
 # from the internet once, remember how far the robot clock is off, and apply that.
 _time_offset = None       # real UTC minus robot clock, in seconds
 _time_offset_at = 0.0
+_last_time_attempt = 0.0
 
 
 def _fetch_real_utc():
@@ -344,9 +413,10 @@ def _fetch_real_utc():
 def _helsinki_now():
     """Current Helsinki time, independent of the robot's (wrong) clock when internet is available."""
     import datetime
-    global _time_offset, _time_offset_at
+    global _time_offset, _time_offset_at, _last_time_attempt
     now_ts = time.time()
-    if _time_offset is None or (now_ts - _time_offset_at) > 600:
+    if (_time_offset is None or (now_ts - _time_offset_at) > 600) and (now_ts - _last_time_attempt) > 60:
+        _last_time_attempt = now_ts
         real_utc = _fetch_real_utc()
         if real_utc is not None:
             robot_utc = datetime.datetime.utcfromtimestamp(now_ts)
@@ -402,6 +472,10 @@ CAMPUS_SYNONYMS = {
     "canteen": ["restaurant", "lunch", "cafeteria", "menu", "tuudo"],
     "cafeteria": ["restaurant", "lunch", "cafeteria", "menu", "tuudo"],
     "food": ["restaurant", "lunch", "menu", "cafe", "tuudo"],
+    "coffee": ["cafe", "cafeteria", "restaurant", "lunch", "kahvila"],
+    "kahvi": ["cafe", "cafeteria", "restaurant", "lunch"],
+    "schedule": ["timetable", "schedule", "tuudo", "pakki"],
+    "exam": ["exam", "tentti", "retake", "grade"],
     "eat": ["restaurant", "lunch", "menu"],
     "ruokala": ["restaurant", "lunch", "cafeteria", "menu", "tuudo"],
     "ravintola": ["restaurant", "lunch", "cafeteria", "menu", "tuudo"],
@@ -409,7 +483,7 @@ CAMPUS_SYNONYMS = {
     "ruokalista": ["restaurant", "lunch", "menu", "tuudo"],
     "lounas": ["restaurant", "lunch", "menu", "tuudo"],
     "kahvila": ["cafe", "cafeteria", "restaurant", "lunch"],
-    "kirjasto": ["library", "book", "borrow", "study", "tuudo"],
+    "kirjasto": ["library", "libleppavaara"],
     "opintotoimisto": ["student", "services", "office", "study", "affairs", "pakki"],
     "aulapalvelut": ["reception", "lobby", "entrance", "services"],
     "lukujärjestys": ["timetable", "schedule", "tuudo", "pakki"],
@@ -514,13 +588,13 @@ class CampusDatabase(object):
                 if len(w) >= 3 and re.search(r'\b' + re.escape(w), a_norm):
                     score += 3 if w in raw_words else 2
 
-            if score >= 5:
+            if score >= 8:
                 scored.append((score, q, a))
 
         if not scored:
             return ""
 
-        scored.sort(key=lambda x: x[0], reverse=True)
+        scored.sort(key=lambda x: (x[0], -len(x[1])), reverse=True)
         top = scored[:top_k]
 
         context_lines = []
@@ -599,7 +673,7 @@ def search_laurea_website(query):
         clean_q = re.sub(r'[^\w\s]', '', query).strip()
         if not clean_q or not words:
             return ""
-        out = _curl_text("https://www.laurea.fi/wp-json/wp/v2/search?search=" + clean_q.replace(" ", "+") + "&per_page=3", 4)
+        out = _curl_text("https://www.laurea.fi/wp-json/wp/v2/search?search=" + urllib.quote_plus(to_utf8(clean_q)) + "&per_page=3", 4)
         data = json.loads(out)
         if not isinstance(data, list) or not data:
             return ""
@@ -627,7 +701,7 @@ def search_wikipedia(query):
         if not clean_q:
             return ""
         url = ("https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrlimit=3&prop=extracts"
-               "&exintro=1&explaintext=1&exsentences=4&format=json&gsrsearch=" + clean_q.replace(" ", "+"))
+               "&exintro=1&explaintext=1&exsentences=4&format=json&gsrsearch=" + urllib.quote_plus(to_utf8(clean_q)))
         data = json.loads(_curl_text(url, 4))
         pages = data.get("query", {}).get("pages", {})
         out_list = []
@@ -649,7 +723,7 @@ def search_web_instant(query):
         clean_q = re.sub(r'[^\w\s]', '', query).strip()
         if not clean_q:
             return ""
-        data = json.loads(_curl_text("https://api.duckduckgo.com/?q=" + clean_q.replace(" ", "+") + "&format=json", 4))
+        data = json.loads(_curl_text("https://api.duckduckgo.com/?q=" + urllib.quote_plus(to_utf8(clean_q)) + "&format=json", 4))
         abstract = to_utf8(data.get("AbstractText", "")).strip()
         if abstract:
             return "[Web: {}] {}".format(to_utf8(data.get("AbstractSource", "Web")), abstract[:700])
@@ -710,17 +784,18 @@ def set_transcript(tablet, transcript):
     if tablet and transcript:
         _ensure_webview_layer_on_top(tablet)
         try:
-            t_js = to_utf8(transcript).replace("\\", "\\\\").replace("'", "\\'")
-            tablet.executeJS("showTranscript('{}');".format(t_js))
+            tablet.executeJS("showTranscript({});".format(json.dumps(_to_unicode(transcript))))
         except Exception: pass
 
 def set_answer(tablet, question, answer, source="ai"):
     if tablet:
         _ensure_webview_layer_on_top(tablet)
         try:
-            q_js = to_utf8(question).replace("\\", "\\\\").replace("'", "\\'")
-            a_js = to_utf8(answer).replace("\\", "\\\\").replace("'", "\\'")
-            tablet.executeJS("showAnswer('{}', '{}', '{}');".format(q_js, a_js, source))
+            tablet.executeJS("showAnswer({}, {}, {});".format(
+                json.dumps(_to_unicode(question)),
+                json.dumps(_to_unicode(answer)),
+                json.dumps(to_utf8(source))
+            ))
         except Exception: pass
 
 def set_no_speech(tablet):
@@ -775,7 +850,9 @@ FINNISH_PHRASE_HINTS = [
     "näkemiin", "nähdään", "hei hei", "anteeksi",
     "moi", "moikka", "moro", "hei", "heippa",
     "mitä", "mitä kuuluu", "missä", "missä on", "milloin", "miten",
-    "kuka", "kuka olet", "onko", "voitko", "puhutko suomea", "kello", "sää"
+    "kuka", "kuka olet", "onko", "voitko", "puhutko suomea", "kello", "sää",
+    "tanssi", "tanssitaan", "käänny", "käänny ympäri", "käänny vasemmalle",
+    "käänny oikealle", "vasemmalle", "oikealle", "lopeta", "odota", "lasten tila"
 ]
 
 # Direct multi-word & single-word spoken mishearing samples -> Canonical Finnish word
@@ -884,7 +961,8 @@ FINNISH_ONLY_INDICATORS = set([
     "mitä", "missä", "milloin", "miten", "kuka", "miksi", "mikä", "onko", "voitko",
     "kerro", "minulle", "kuuluu", "kirjasto", "ravintola", "ruokala", "ruokalista",
     "lounas", "kahvila", "opintotoimisto", "lukujärjestys", "opiskelijakortti",
-    "pysäköinti", "vessa", "osoite", "aukioloajat", "juna", "bussi", "kello", "sää"
+    "pysäköinti", "vessa", "osoite", "aukioloajat", "juna", "bussi", "kello", "sää",
+    "tanssi", "tanssitaan", "käänny", "ympäri", "vasemmalle", "oikealle", "lopeta", "odota"
 ])
 
 ENGLISH_SENTENCE_INDICATORS = set([
@@ -1087,176 +1165,186 @@ def transcribe_audio_google(wav_bytes):
         print("[Laurimate] STT Error: {}".format(e))
         return "", "en"
 
+# ==================================================================
+# AI Answering: natural conversation grounded in campus.json
+# (Groq -> Gemini -> Firebase fallback; all called with curl because
+#  Pepper's Python 2.7 SSL stack is too old for modern TLS)
+# ==================================================================
 
-def ensure_complete_sentences(text, max_words=50):
+MAX_ANSWER_WORDS = 70
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GEMINI_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+try:
+    _EMOJI_RE = re.compile(u"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]", re.UNICODE)
+except re.error:
+    _EMOJI_RE = re.compile(u"[\u2600-\u27BF\uFE0F\u200d]", re.UNICODE)
+
+
+def clean_for_speech(text):
+    """Removes markdown, list markers, emojis and NAOqi control characters (^ and \\)."""
+    t = _to_unicode(text)
+    t = _EMOJI_RE.sub(u"", t)
+    t = t.replace(u"\u2018", u"'").replace(u"\u2019", u"'").replace(u"\u201c", u'"').replace(u"\u201d", u'"')
+    t = re.sub(u"[\u2010-\u2015]", u"-", t)
+    t = t.replace(u"\u00a0", u" ").replace(u"\u202f", u" ")
+    t = re.sub(u"\\[([^\\]]+)\\]\\([^)]+\\)", u"\\1", t)
+    t = re.sub(u"(?m)^\\s*(?:[-*\u2022]+|\\d+[.)])\\s+", u"", t)
+    t = re.sub(u"[*_#`>|~^\\\\]", u"", t)
+    t = re.sub(u"\\s+", u" ", t).strip()
+    return t.encode("utf-8")
+
+
+def ensure_complete_sentences(text, max_words=MAX_ANSWER_WORDS):
     """
-    Ensures answers stay strictly under ~50 words and NEVER cut off mid-sentence.
-    Guarantees the text ends with complete sentences.
+    Keeps the answer short enough to speak and guarantees it never ends mid-sentence.
+    The SAME text is shown on the tablet and spoken, so they always match.
     """
-    if not text:
+    clean = clean_for_speech(text)
+    if not clean:
         return ""
-    clean = re.sub(r'[\*\_#`]', '', text).strip()
     words = clean.split()
-    if not words:
-        return ""
-
-    # Find all sentence endings (. ! ?)
-    matches = list(re.finditer(r'[\.\!\?](?:\s+|$)', clean))
-    if not matches:
-        return clean + "."
-
-    # If within word limit and ends in punctuation, keep as-is
-    if len(words) <= max_words and clean[-1] in ".!?":
+    ends = list(re.finditer(r'[.!?]["\')\]]*(?=\s|$)', clean))
+    if not ends:
+        if len(words) > max_words:
+            clean = " ".join(words[:max_words])
+        return clean.rstrip(",;:- ") + "."
+    if len(words) <= max_words and clean.rstrip("\"')]")[-1:] in (".", "!", "?"):
         return clean
-
-    # Pick the best sentence boundary that respects the word limit
-    best_end = matches[0].end()
-    for m in matches:
-        sub = clean[:m.end()].strip()
-        if len(sub.split()) <= max_words + 6:
-            best_end = m.end()
+    best = None
+    for m in ends:
+        if len(clean[:m.end()].split()) <= max_words + 8:
+            best = m.end()
         else:
             break
-
-    result = clean[:best_end].strip()
-    if result and result[-1] not in ".!?":
-        result += "."
-    return result
+    if best is None:
+        best = ends[0].end()
+    return clean[:best].strip()
 
 
-def query_groq_ai(question, context_text="", lang="en"):
-    """
-    Calls Groq API directly from Pepper via curl (handles modern SSL/TLS).
-    Blazing fast (~200ms) with 14,400 free requests per day.
-    """
-    if not GROQ_API_KEY:
-        return ""
+_provider_cooldown = {}
 
+
+def _provider_ok(name):
+    return time.time() >= _provider_cooldown.get(name, 0.0)
+
+
+def _provider_fail(name, secs=45.0):
+    _provider_cooldown[name] = time.time() + secs
+
+
+def _curl_post_json(url, payload_obj, headers=None, timeout=12):
+    """POST JSON with curl. Returns (parsed_json_or_None, raw_text)."""
+    body = json.dumps(payload_obj, ensure_ascii=True)
+    cmd = ["curl", "-k", "-s", "--max-time", str(timeout), "-X", "POST", url,
+           "-H", "Content-Type: application/json"]
+    for h in (headers or []):
+        cmd += ["-H", h]
+    cmd += ["--data-binary", "@-"]
     try:
-        lang_name = u"Finnish" if lang == "fi" else u"English"
-        live_weather = unicode(get_live_weather())
-        live_time = unicode(get_live_time_str(lang))
-
-        sys_prompt = (
-            u"You are Laurimate, the friendly, intelligent campus assistant robot (SoftBank Pepper) "
-            u"at Laurea University of Applied Sciences in Espoo, Finland. Created by Rakesh & Prasiddha.\n\n"
-            u"CRITICAL CONVERSATION & LENGTH RULES:\n"
-            u"1. STRICT 50-WORD LIMIT: Keep your total spoken answer strictly under 50 words.\n"
-            u"2. COMPLETE SENTENCES ONLY: You must NEVER cut off mid-sentence or mid-thought. Every sentence must end with a full stop or question mark.\n"
-            u"3. DO NOT CREATE LONG ANSWERS: Keep your response concise (1 to 2 spoken sentences). "
-            u"If a topic requires more information or a longer response, provide the brief core answer first and ask: "
-            u"'Would you like to know more about this?' (or in Finnish: 'Haluatko tietää tästä lisää?').\n"
-            u"4. NEVER use bullet points, asterisks, markdown formatting, numbered lists, or emojis because you are speaking out loud.\n"
-            u"5. Always speak in " + lang_name + u".\n"
-            u"6. ANSWER ANY QUESTION, BUT ONLY WITH CORRECT INFORMATION. Use this order of trust: "
-            u"(1) the REFERENCE SOURCES below (Laurea database first, then laurea.fi pages, then Wikipedia/web extracts), "
-            u"(2) your own knowledge ONLY for well-established general facts you are certain about, simple explanations, maths, jokes and chit-chat.\n"
-            u"7. For anything about Laurea or this campus (services, rooms, people, schedules, prices, rules, deadlines, contacts) use ONLY the reference sources. "
-            u"Never guess Laurea details. Ignore sources that are not clearly relevant to the question.\n"
-            u"8. If you are not sure the answer is correct, or the sources do not contain it, say so honestly: " + (u"'En valitettavasti tiedä tätä varmasti.'" if lang == "fi" else u"'Hmm, I am not sure about that one.'") + u" Never make something up.\n"
-            u"9. Tell short, clean, family-friendly jokes when asked. Use the live date/time and weather below when asked. You are Laurimate, a Pepper robot created by Rakesh and Prasiddha.\n\n"
-            u"LIVE ENVIRONMENT CONTEXT:\n"
-            u"- Current Local Date & Time: " + live_time + u"\n"
-            u"- Current Weather in Leppavaara, Espoo: " + live_weather + u"\n"
-            u"- Campus Location: Vanha maantie 9, Leppavaara, 02650 Espoo.\n\n"
-        )
-        if context_text:
-            if isinstance(context_text, str):
-                context_text = context_text.decode("utf-8", "ignore")
-            sys_prompt += u"REFERENCE SOURCES (database first, then laurea.fi, then web):\n" + unicode(context_text) + u"\n\n"
-
-        if isinstance(question, str):
-            question_u = question.decode("utf-8", "ignore")
-        else:
-            question_u = unicode(question)
-
-        payload_obj = {
-            "model": GROQ_MODEL,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": question_u}
-            ],
-            "temperature": 0.1,
-            "max_tokens": 140
-        }
-        payload = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
-
-        cmd = [
-            "curl", "-k", "-s", "--max-time", "8", "-X", "POST",
-            "https://api.groq.com/openai/v1/chat/completions",
-            "-H", "Content-Type: application/json",
-            "-H", "User-Agent: curl/7.68.0",
-            "-H", "Authorization: Bearer " + GROQ_API_KEY,
-            "-d", "@-"
-        ]
-
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = p.communicate(input=payload)
-        data = json.loads(out)
-
-        raw_content = data["choices"][0]["message"]["content"]
-        if isinstance(raw_content, unicode):
-            raw_content = raw_content.encode("utf-8", "ignore")
-        clean_reply = ensure_complete_sentences(raw_content, max_words=50)
-        print("[Laurimate] Groq AI ({}) -> '{}'".format(GROQ_MODEL, clean_reply[:80]))
-        return clean_reply
+        out, _ = p.communicate(input=body)
     except Exception as e:
-        print("[Laurimate] Groq Error: {}".format(e))
-        return ""
-
-
-def query_gemini_ai(question, context_text="", lang="en"):
-    """
-    Direct Gemini API call if user provided GEMINI_API_KEY.
-    """
-    if not GEMINI_API_KEY:
-        return ""
+        return None, str(e)
     try:
-        lang_name = "Finnish" if lang == "fi" else "English"
-        live_weather = get_live_weather()
-        live_time = get_live_time_str(lang)
+        return json.loads(out), out
+    except Exception:
+        return None, out or ""
 
-        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + GEMINI_API_KEY
-        sys_prompt = (
-            "You are Laurimate, the campus assistant robot at Laurea University of Applied Sciences in Espoo, Finland. "
-            "Created by Rakesh & Prasiddha.\n"
-            "CRITICAL RULES:\n"
-            "- STRICT 50-WORD LIMIT: Keep your response strictly under 50 words in 1 to 2 spoken sentences.\n"
-            "- COMPLETE SENTENCES ONLY: Never cut off mid-thought; every sentence must finish completely with punctuation.\n"
-            "- DO NOT CREATE LONG ANSWERS: If a topic needs a longer response, answer the key question first and ask: "
-            "'Would you like to know more about this?' (or in Finnish: 'Haluatko tietää tästä lisää?').\n"
-            "- Never use asterisks, markdown, or emojis. Speak in " + lang_name + ".\n"
-            "- Answer any question, but ONLY with correct information. Trust order: 1) the Reference Sources below (Laurea database, then laurea.fi, then Wikipedia/web), 2) your own knowledge only for facts you are certain about, jokes and chit-chat.\n"
-            "- For Laurea/campus matters use ONLY the Reference Sources; never guess. Ignore irrelevant sources.\n"
-            "- If you are not sure it is correct, reply honestly: " + ("'En valitettavasti tiedä tätä varmasti.'" if lang == "fi" else "'Sorry, I am not certain about that.'") + " Never make things up.\n"
-            "Live Time: " + live_time + " | Live Espoo Weather: " + live_weather + "\n"
-        )
-        if context_text:
-            sys_prompt += "Reference Sources:\n" + context_text + "\n"
 
-        payload = json.dumps({
-            "contents": [
-                {"role": "user", "parts": [{"text": sys_prompt + "\nUser question: " + question}]}
-            ],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 140}
-        })
-        req = urllib2.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        resp = urllib2.urlopen(req, timeout=10)
-        data = json.loads(resp.read())
-        reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        clean_reply = ensure_complete_sentences(reply, max_words=50)
-        print("[Laurimate] Gemini AI -> '{}'".format(clean_reply[:80]))
-        return clean_reply
-    except Exception as e:
-        print("[Laurimate] Gemini Error: {}".format(e))
+def _call_groq(messages, max_tokens, temperature):
+    if not GROQ_API_KEY or not _provider_ok("groq"):
         return ""
+    for model in GROQ_MODELS:
+        payload = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        if "gpt-oss" in model:
+            payload["reasoning_effort"] = "low"
+            payload["max_tokens"] = max(max_tokens, 1200)
+        data, raw = _curl_post_json(GROQ_URL, payload,
+                                    ["Authorization: Bearer " + GROQ_API_KEY, "User-Agent: curl/7.68.0"], 12)
+        try:
+            content = to_utf8(data["choices"][0]["message"]["content"]).strip()
+            if content:
+                return content
+        except Exception:
+            pass
+        print("[Laurimate] Groq ({}) failed: {}".format(model, to_utf8(raw)[:220]))
+    _provider_fail("groq")
+    return ""
+
+
+def _call_gemini(messages, max_tokens, temperature):
+    if not GEMINI_API_KEY or not _provider_ok("gemini"):
+        return ""
+    system_txt = u"\n\n".join([_to_unicode(m["content"]) for m in messages if m["role"] == "system"])
+    contents = []
+    for m in messages:
+        if m["role"] == "system":
+            continue
+        role = "model" if m["role"] == "assistant" else "user"
+        txt = _to_unicode(m["content"])
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"][0]["text"] += u"\n" + txt
+        else:
+            contents.append({"role": role, "parts": [{"text": txt}]})
+    for model_raw in GEMINI_MODELS:
+        model = to_utf8(model_raw)
+        gen_cfg = {"temperature": temperature, "maxOutputTokens": max_tokens}
+        if "2.5-flash" in model:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}   # fast replies, no hidden thinking
+        payload = {"contents": contents, "generationConfig": gen_cfg}
+        if system_txt:
+            payload["systemInstruction"] = {"parts": [{"text": system_txt}]}
+        data, raw = _curl_post_json(GEMINI_URL_TMPL.format(model=model), payload,
+                                    ["x-goog-api-key: " + GEMINI_API_KEY], 12)
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            txt = to_utf8(u"".join([_to_unicode(p.get("text", u"")) for p in parts if not p.get("thought")])).strip()
+            if txt:
+                return txt
+        except Exception:
+            pass
+        print("[Laurimate] Gemini ({}) failed: {}".format(model, to_utf8(raw)[:220]))
+    _provider_fail("gemini")
+    return ""
+
+
+def _call_firebase(question):
+    if not FIREBASE_URL or not question or not _provider_ok("firebase"):
+        return ""
+    data, raw = _curl_post_json(FIREBASE_URL, {"message": _to_unicode(question)}, None, 12)
+    try:
+        reply = to_utf8(data.get("reply", "")).strip()
+        if reply:
+            return reply
+    except Exception:
+        pass
+    print("[Laurimate] Firebase backend failed: {}".format(to_utf8(raw)[:160]))
+    _provider_fail("firebase", 120.0)
+    return ""
+
+
+def _llm_chat(messages, max_tokens=320, temperature=0.55, fallback_question=None):
+    """Asks the AI providers in order and returns the first non-empty reply ('' if all fail)."""
+    for prov in AI_PROVIDER_ORDER:
+        reply = ""
+        if prov == "groq":
+            reply = _call_groq(messages, max_tokens, temperature)
+        elif prov == "gemini":
+            reply = _call_gemini(messages, max_tokens, temperature)
+        elif prov == "firebase" and fallback_question:
+            reply = _call_firebase(fallback_question)
+        if reply:
+            print("[Laurimate] AI reply via {}".format(prov))
+            return reply
+    return ""
 
 
 # ------------------------------------------------------------------
-# Conversation memory: remembered until the start/welcome page returns
+# Conversation memory: kept until the welcome screen returns
 # ------------------------------------------------------------------
-conversation_history = []      # list of (user_text, assistant_text)
-MAX_HISTORY_TURNS = 8
+conversation_history = []      # list of (user_text, assistant_text) utf-8
+MAX_HISTORY_TURNS = 6
 
 
 def clear_conversation_memory():
@@ -1264,274 +1352,224 @@ def clear_conversation_memory():
     print("[Laurimate] Conversation memory cleared.")
 
 
-def _history_text(max_turns=6):
-    if not conversation_history:
-        return u""
-    lines = []
-    for q, a in conversation_history[-max_turns:]:
-        lines.append(u"User: " + (q.decode("utf-8", "ignore") if isinstance(q, str) else q))
-        lines.append(u"Laurimate: " + (a.decode("utf-8", "ignore") if isinstance(a, str) else a))
-    return u"\n".join(lines)
+def remember_exchange(question, answer):
+    conversation_history.append((to_utf8(question), to_utf8(answer)))
+    del conversation_history[:-MAX_HISTORY_TURNS]
 
 
-def _resolve_followup(question, lang="en"):
-    """Turns a short follow-up ('another one', 'and in Finnish?', 'why?') into a standalone question."""
-    if not conversation_history:
-        return question
-    if len(question.split()) > 10:
-        return question
-    sys_txt = (
-        u"Rewrite the user's LAST message as a complete standalone question or request, using the conversation for context. "
-        u"Resolve words like 'another', 'again', 'one more', 'it', 'that', 'there', 'why', 'and you?'. "
-        u"If the user asks for 'another'/'one more' of something (joke, fact, riddle...), make clear it must be DIFFERENT from the earlier one. "
-        u"If the message is already standalone, output it unchanged. Output ONLY the rewritten message, nothing else, in the user's language."
-    )
-    user_txt = u"CONVERSATION:\n" + _history_text(4) + u"\n\nLAST MESSAGE: " + (question.decode("utf-8", "ignore") if isinstance(question, str) else question)
-    out = _llm_chat(sys_txt, user_txt, 120)
-    out = to_utf8(out).strip().strip('"')
-    if out and len(out) < 300:
-        if out != question:
-            print("[Laurimate] Follow-up resolved: '{}' -> '{}'".format(question, out))
-        return out
-    return question
-
-
-def _llm_chat(system_text, user_text, max_tokens=220):
-    """One AI call (Groq first, then Gemini). Returns raw text or ''."""
-    if isinstance(system_text, str):
-        system_text = system_text.decode("utf-8", "ignore")
-    if isinstance(user_text, str):
-        user_text = user_text.decode("utf-8", "ignore")
-    if GROQ_API_KEY:
-        try:
-            payload = json.dumps({
-                "model": GROQ_MODEL,
-                "messages": [{"role": "system", "content": system_text}, {"role": "user", "content": user_text}],
-                "temperature": 0.1,
-                "reasoning_effort": "low",
-                "max_tokens": max(max_tokens, 1200)
-            }, ensure_ascii=False).encode("utf-8")
-            cmd = ["curl", "-k", "-s", "--max-time", "10", "-X", "POST",
-                   "https://api.groq.com/openai/v1/chat/completions",
-                   "-H", "Content-Type: application/json", "-H", "User-Agent: curl/7.68.0",
-                   "-H", "Authorization: Bearer " + GROQ_API_KEY, "-d", "@-"]
-            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            out, _ = p.communicate(input=payload)
-            content = json.loads(out)["choices"][0]["message"]["content"]
-            if isinstance(content, unicode):
-                content = content.encode("utf-8", "ignore")
-            if content and content.strip():
-                return content.strip()
-        except Exception as e:
-            print("[Laurimate] Groq call error: {}".format(e))
-    if GEMINI_API_KEY:
-        try:
-            url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=" + GEMINI_API_KEY
-            payload = json.dumps({
-                "contents": [{"role": "user", "parts": [{"text": system_text + u"\n\n" + user_text}]}],
-                "generationConfig": {"temperature": 0.1, "maxOutputTokens": max(max_tokens, 700)}
-            })
-            req = urllib2.Request(url, data=payload, headers={"Content-Type": "application/json"})
-            data = json.loads(urllib2.urlopen(req, timeout=10).read())
-            txt = data["candidates"][0]["content"]["parts"][0]["text"]
-            if isinstance(txt, unicode):
-                txt = txt.encode("utf-8", "ignore")
-            return txt.strip()
-        except Exception as e:
-            print("[Laurimate] Gemini call error: {}".format(e))
-    return ""
-
-
-def _uncertain_msg(lang):
-    if lang == "fi":
-        return "Hmm, en ole varma tästä. Anteeksi!"
-    return "Hmm, I'm not sure about that one, sorry!"
-
-
-def _hedged_answer(question, draft, lang):
-    """If the AI already has a real answer, return it directly and naturally; only say 'not sure' if draft had no answer."""
-    low = draft.lower()
-    if (not draft) or any(k in low for k in ["not sure", "don't know", "do not know", "no idea", "en tied", "en ole varma"]):
-        return _uncertain_msg(lang)
-    return ensure_complete_sentences(draft, max_words=50)
-
-
-def _persona_block(lang):
+def _system_prompt(lang, campus_context, web_context=None, allow_search=True):
     lang_name = u"Finnish" if lang == "fi" else u"English"
-    return (
-        u"You are Laurimate, a warm, witty, friendly campus assistant robot (SoftBank Pepper) at Laurea University of Applied Sciences in Espoo, Finland, "
-        u"created by Rakesh and Prasiddha. Speak in " + lang_name + u". Talk like a natural, friendly person having a chat: casual, direct, no stiff phrases "
-        u"like 'according to my database', 'reliable source', or 'as an AI'. Spoken style: under 50 words, 1 to 2 complete sentences, no markdown, bullet points or emojis. "
-        u"For small talk (e.g. 'what are you doing?', 'how are you?') reply naturally and playfully, like 'Just hanging out and waiting to help you, what's up?'.\n"
-        u"LIVE CONTEXT: Helsinki date/time: " + unicode(get_live_time_str(lang)) + u" | Weather in Leppavaara: " + unicode(get_live_weather()) + u"\n"
-        + ((u"RECENT CONVERSATION (use it to understand follow-ups; never repeat a joke or answer you already gave):\n" + _history_text() + u"\n") if conversation_history else u"")
+    unsure = (u"Hmm, en ole siitä ihan varma. Kannattaa kysyä aulapalveluista ensimmäisestä kerroksesta."
+              if lang == "fi" else
+              u"Hmm, I'm not completely sure about that one. The lobby services on the first floor can help you.")
+    p = (
+        u"You are Laurimate, a friendly, warm and slightly witty humanoid robot (SoftBank Pepper) working as the campus "
+        u"assistant at Laurea University of Applied Sciences, Leppavaara campus, Espoo, Finland. You were created by "
+        u"Rakesh and Prasiddha. You are talking OUT LOUD with a person standing in front of you.\n\n"
+        u"HOW YOU TALK:\n"
+        u"- Sound like a helpful, cheerful person having a real conversation, never like a database or a search engine. "
+        u"Vary your wording. Sometimes start with a natural spoken touch (for example 'Sure!', 'Good question!', 'Oh, that one is easy.') but not every time.\n"
+        u"- Reply in " + lang_name + u". Keep it short for speech: usually 1 to 3 sentences, at most about 60 words. Every sentence must be complete.\n"
+        u"- Plain spoken text only: no markdown, lists, asterisks, parentheses, emojis or headings. Say web addresses like 'laurea dot fi'.\n"
+        u"- If a topic needs more detail, give the key answer first and then offer to tell more.\n"
+        u"- Use the earlier conversation to understand follow-up questions, and never repeat a joke or answer you already gave.\n"
+        u"- You can answer general questions (science, maths, history, language, everyday advice, jokes, small talk) naturally from your own knowledge.\n"
+        u"- You are Laurimate. Never say you are ChatGPT, Gemini, Llama or 'an AI language model'.\n\n"
+        u"CAMPUS KNOWLEDGE RULES:\n"
+        u"- For anything about Laurea (places, services, contacts, rules, opening hours, people, prices, dates) the CAMPUS NOTES and CORE CAMPUS FACTS below are your source of truth.\n"
+        u"- Rephrase the relevant notes in your own natural words and combine them into a smooth answer. Never read them word for word, never list them, never say 'according to my database' or 'my notes'.\n"
+        u"- Never invent Laurea details (floors, rooms, phone numbers, emails, names, times, prices) that are not explicitly in the notes. If the notes do not cover it, say honestly something like: '" + unsure + u"'\n"
+        u"- Ignore notes that are not relevant to the question.\n\n"
     )
+    if web_context is not None:
+        p += (u"WEB RESULTS (use them to answer; if they do not answer the question, say honestly you are not sure):\n"
+              + (_to_unicode(web_context) or u"(no results found)") + u"\n\n")
+    elif allow_search:
+        p += (u"LIVE FACTS: If the question needs current, changing real-world facts you cannot be sure about (who holds an office now, "
+              u"news, today's events, recent records, current prices), reply with exactly 'SEARCH: <3 to 6 keyword web search query>' and nothing else. "
+              u"Do NOT search for small talk, jokes, maths, stable general knowledge, campus questions, the time or the weather.\n\n")
+    p += (u"LIVE CONTEXT:\n- Helsinki date and time: " + _to_unicode(get_live_time_str(lang)) +
+          u"\n- Weather in Leppavaara now: " + _to_unicode(get_live_weather()) + u"\n\n")
+    p += _to_unicode(CORE_CAMPUS_FACTS) + u"\n\n"
+    if campus_context:
+        p += u"CAMPUS NOTES (most relevant first):\n" + _to_unicode(campus_context) + u"\n"
+    return p
 
 
-def answer_with_ai_then_verify(question, lang="en"):
-    """
-    1) AI drafts a natural answer.
-    2) If the AI is confident (needs_verification=False), return it immediately.
-    3) If it needs a web check (e.g. AI is unsure or specific Laurea website info), search using clean keywords.
-       If web sources provide a clear answer/correction, use it; otherwise keep the AI's natural draft.
-    """
-    draft_sys = _persona_block(lang) + (
-        u"TASK: Answer the user's question naturally and accurately. Reply ONLY with a JSON object, no other text:\n"
-        u'{"answer": "<natural spoken answer>", "needs_verification": true or false, "search_query": "<2-5 core keywords for web search, no filler words>"}\n'
-        u"Set needs_verification to FALSE when you know the answer confidently and it does not change over time "
-        u"(small talk, jokes, maths, capitals, science, history, definitions, or LIVE CONTEXT date/time/weather).\n"
-        u"Set needs_verification to TRUE when the answer can change over time (current presidents, prime ministers, office holders, "
-        u"current events, prices, records), when you are not 100% sure, or when it is a specific Laurea detail not in the database.\n"
-        u"Never invent facts, and NEVER say 'I don't have a reliable source'."
-    )
-    raw = _llm_chat(draft_sys, question, 260)
-    if not raw:
-        return ""
-    answer, needs, search_q = raw, False, ""
-    m = re.search(r'\{.*\}', raw, re.S)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            answer = to_utf8(obj.get("answer", "")).strip()
-            needs = bool(obj.get("needs_verification", False))
-            search_q = to_utf8(obj.get("search_query", "")).strip()
-        except Exception:
-            pass
-    answer = ensure_complete_sentences(answer, max_words=50)
-    print("[Laurimate] AI draft (verify={}): {}".format(needs, answer[:90]))
-    if not answer:
-        return ""
-    if not needs:
-        return answer
-
-    if not search_q:
-        search_q = " ".join([w for w in re.findall(r'\w+', question) if w.lower() not in STOP_WORDS and len(w) > 2][:5]) or question
-    print("[Laurimate] Verifying with search: '{}'".format(search_q))
-    sources = gather_web_sources(search_q)
-    if not sources:
-        return _hedged_answer(question, answer, lang)
-
-    verify_sys = _persona_block(lang) + (
-        u"TASK: You are given a QUESTION, a DRAFT ANSWER and web SOURCES. Rules:\n"
-        u"- If the sources clearly answer the question or correct the draft, output a natural spoken answer using the sources.\n"
-        u"- If the sources are unrelated/unhelpful, output the DRAFT ANSWER as-is (unless the draft says 'I am not sure', in which case output NOT_VERIFIED).\n"
-        u"- NEVER mention sources, searching, or 'reliable source'. Output only the final spoken answer (or NOT_VERIFIED)."
-    )
-    verify_user = (
-        u"QUESTION: " + (question.decode("utf-8", "ignore") if isinstance(question, str) else question) + u"\n\nDRAFT ANSWER: " + answer.decode("utf-8", "ignore") +
-        u"\n\nSOURCES:\n" + u"\n\n".join([s.decode("utf-8", "ignore") for s in sources])
-    )
-    verdict = _llm_chat(verify_sys, verify_user, 220)
-    if not verdict or "NOT_VERIFIED" in verdict:
-        return _hedged_answer(question, answer, lang)
-    final = ensure_complete_sentences(verdict, max_words=50)
-    print("[Laurimate] Verified answer: {}".format(final[:90]))
-    return final
+def _build_messages(question, lang, campus_context, web_context=None, allow_search=True):
+    msgs = [{"role": "system", "content": _system_prompt(lang, campus_context, web_context, allow_search)}]
+    for q, a in conversation_history[-MAX_HISTORY_TURNS:]:
+        msgs.append({"role": "user", "content": _to_unicode(q)})
+        msgs.append({"role": "assistant", "content": _to_unicode(a)})
+    msgs.append({"role": "user", "content": _to_unicode(question)})
+    return msgs
 
 
-def answer_from_database_with_ai(question, campus_context, lang="en"):
-    """Takes raw facts from campus.json and uses the AI to format them into a natural spoken answer."""
-    if not campus_context:
-        return ""
-    sys_txt = _persona_block(lang) + (
-        u"TASK: Take the data from the CAMPUS.JSON DATABASE ENTRIES (and CORE CAMPUS FACTS) below and format it into a clear, "
-        u"natural, conversational spoken answer to the user's question.\n"
-        u"- The database entries are written as short notes (for example: \"Connect to 'eduroam' network. Use username@laurea.fi and your Laurea password.\" "
-        u"or \"About 7-8 min walk (~600m).\"). Do NOT read short fragments verbatim — rewrite and combine the relevant facts into 1 to 2 smooth, natural spoken sentences "
-        u"(for example: \"The Wi-Fi SSID is the eduroam network, and you can log in using your student email and password.\").\n"
-        u"- Use ONLY the facts from the database entries below; do not invent details.\n"
-        u"- Do NOT say 'according to the database'.\n"
-        u"- ONLY if the user's question is NOT answered by any of the database entries or core campus facts below, output exactly: NO_DB_MATCH"
-    )
-    q_u = question.decode("utf-8", "ignore") if isinstance(question, str) else unicode(question)
-    ctx_u = campus_context.decode("utf-8", "ignore") if isinstance(campus_context, str) else unicode(campus_context)
-    user_txt = CORE_CAMPUS_FACTS + u"\n\nMATCHED CAMPUS.JSON ENTRIES:\n" + ctx_u + u"\n\nUSER QUESTION: " + q_u
-    out = _llm_chat(sys_txt, user_txt, 220)
-    if not out or "NO_DB_MATCH" in out:
-        return ""
-    reply = ensure_complete_sentences(out, max_words=50)
-    print("[Laurimate] Formatted campus.json answer via AI -> '{}'".format(reply[:90]))
-    return reply
+def _offline_answer(question, lang):
+    """Used only when no AI provider is reachable."""
+    clean_q = re.sub(r'[^\w\s]', '', question).lower()
+    if any(w in clean_q for w in ["weather", "sää", "temperature", "rain", "snow", "cold", "warm"]):
+        if lang == "fi":
+            return "Täällä Leppävaarassa sää on nyt: " + get_live_weather() + ".", "weather"
+        return "Right now in Leppävaara it's " + get_live_weather() + ".", "weather"
+    if any(w in clean_q for w in ["time", "kello", "aika", "date", "päivä", "day"]):
+        if lang == "fi":
+            return "Nyt on " + get_live_time_str(lang) + ".", "time"
+        return "It's " + get_live_time_str(lang) + ".", "time"
+    match, _ = campus_db.get_best_match(question)
+    if match:
+        a = ensure_complete_sentences(match[1])
+        if lang == "fi":
+            return "Tässä mitä tiedän: " + a, "faq"
+        return "Here's what I know: " + a, "faq"
+    if lang == "fi":
+        return "Anteeksi, en saa juuri nyt yhteyttä aivoihini. Kokeillaan hetken päästä uudelleen!", "faq"
+    return "Sorry, I can't reach my brain on the internet right now. Let's try again in a moment!", "faq"
 
 
 def get_answer_for_question(question, lang="en"):
-    """Conversation-aware entry point: resolves follow-ups, answers, then remembers the exchange."""
-    standalone = _resolve_followup(question, lang)
-    answer, source = _answer_core(standalone, lang)
-    conversation_history.append((to_utf8(question), to_utf8(answer)))
-    del conversation_history[:-MAX_HISTORY_TURNS]
+    """
+    Conversation-aware answer pipeline:
+      1. Instant replies for greetings / thanks
+      2. Retrieve the most relevant campus.json notes (if any)
+      3. One natural AI answer with campus notes + live context + conversation history
+      4. Web check only when the AI asks for it (current facts)
+      5. Offline fallback when no AI is reachable
+    """
+    clean_q = re.sub(r'[^\w\s]', '', question).lower().strip()
+    if clean_q in INSTANT_CACHE:
+        answer = INSTANT_CACHE[clean_q]
+        remember_exchange(question, answer)
+        return answer, "faq"
+
+    retrieval_q = question
+    if conversation_history and len(question.split()) <= 6:
+        retrieval_q = question + " " + conversation_history[-1][0]
+    campus_ctx = campus_db.get_context(retrieval_q, top_k=6)
+
+    raw = _llm_chat(_build_messages(question, lang, campus_ctx), 320, 0.55, fallback_question=question)
+    source = "faq" if campus_ctx else "ai"
+
+    if raw and raw.strip().upper().startswith("SEARCH:"):
+        search_line = raw.strip().splitlines()[0]
+        search_q = search_line.split(":", 1)[1].strip().strip('"') or question
+        print("[Laurimate] AI asked for a web check: '{}'".format(search_q))
+        sources = gather_web_sources(search_q)
+        raw = _llm_chat(_build_messages(question, lang, campus_ctx, web_context="\n\n".join(sources), allow_search=False),
+                        320, 0.4)
+        source = "ai"
+        if raw and raw.strip().upper().startswith("SEARCH:"):
+            raw = ""
+
+    if raw:
+        answer = ensure_complete_sentences(raw)
+        print("[Laurimate] Answer ({}): {}".format(source, answer[:120]))
+    else:
+        answer, source = _offline_answer(question, lang)
+    if not answer:
+        answer, source = _offline_answer(question, lang)
+    remember_exchange(question, answer)
     return answer, source
 
 
-def _answer_core(question, lang="en"):
+# ==================================================================
+# Voice Commands (English & Finnish)
+# ==================================================================
+
+_B = u"(?=$|[\\s,.!?])"
+_STOP_RE = re.compile(
+    u"^(?:(?:ok|okay|hey|please|pepper|laurimate|no|oh|ah|just|then|well|actually)[ ,]+)*"
+    u"(?:stop(?: it| that| talking| speaking| please| now)*|wait(?: a (?:second|sec|moment|minute))?|hold on|"
+    u"be quiet|quiet|shut up|enough|never ?mind|forget (?:it|that|about it)|leave (?:it|that)(?: now| alone)?|"
+    u"skip (?:it|that)|skip|cancel(?: that)?|"
+    u"lopeta|odota(?: hetki)?|hiljaa|ole hiljaa|anna olla|unohda (?:se|tuo)|unohda|riittää|seis)" + _B, re.U)
+_UNAMBIGUOUS_STOP_RE = re.compile(
+    u"^(?:(?:ok|okay|hey|please|pepper|laurimate|no|oh|ah|just|then|well|actually)[ ,]+)*"
+    u"(?:stop (?:it|that|talking|speaking)|wait a (?:second|sec|moment|minute)|hold on|be quiet|shut up|"
+    u"never ?mind|forget (?:it|that|about it)|leave (?:it|that)(?: now| alone)?|skip (?:it|that)|"
+    u"lopeta|odota hetki|ole hiljaa|anna olla|unohda (?:se|tuo))(?=$|[\s,.!?])", re.U)
+_CONNECTOR_RE = re.compile(u"^(?:(?:and|now|then|instead|so|but|please|ok|okay|ja|nyt|sitten|sen sijaan|mutta)[ ,]+)+", re.U)
+_POLITE_RE = re.compile(
+    u"^(?:(?:hey|hi|ok|okay|please|pepper|laurimate|robot|now|so|just|then|can you|could you|would you|will you|can u|"
+    u"you can|i want you to|i'd like you to|let'?s|lets|go ahead and|voitko|voisitko|osaatko|pystytkö|"
+    u"ole hyvä ja|nyt|hei)[ ,]+)*", re.U)
+_QUESTION_STARTS = (u"where", u"how", u"which", u"when", u"why", u"what", u"who", u"is there", u"are there",
+                    u"does", u"did", u"missä", u"miten", u"mihin", u"mistä", u"milloin", u"kuinka", u"mikä", u"onko")
+
+_COMMAND_PATTERNS = [
+    ("kids_mode", u"(?:start |open |switch to |go to |turn on |activate |begin )?(?:the )?(?:kids?|children'?s?|child) (?:mode|fun|show|games?)"
+                  u"|(?:käynnistä |avaa )?(?:lasten ?tila|lapsitila|lasten ?ohjelma)"),
+    ("turn_around", u"(?:turn|spin|rotate)(?: yourself| your body)?(?: all the way)? around|turn (?:back|180)|face the other way|about face"
+                    u"|käänny (?:ympäri|takaisin)|käännä selkä"),
+    ("spin", u"spin(?: around)?(?: in a circle)?|do a (?:spin|360|full turn|full circle)|turn 360|360|twirl|pyörähdä|pyöri|tee piruetti"),
+    ("turn_left", u"(?:turn|rotate|look)(?: to)?(?: the| your)? left|käänny vasemmalle|katso vasemmalle"),
+    ("turn_right", u"(?:turn|rotate|look)(?: to)?(?: the| your)? right|käänny oikealle|katso oikealle"),
+    ("face_me", u"face me|look at me|turn (?:to|towards|toward) me|come face me|katso (?:minua|tänne|minuun)|käänny (?:minuun päin|tänne|minua kohti)"),
+    ("dance", u"dance(?: for (?:me|us)| with (?:me|us)| please| a little| now)*|do a (?:little )?dance|do some dancing|start dancing|time to dance"
+              u"|show (?:me|us) (?:a |your |some )?(?:dance|dance moves|moves)|bust a move|tanssi(?:taan|a)?|näytä tanssi|tee tanssi"),
+    ("wave", u"wave(?: (?:at|to) (?:me|us))?|wave your hand|say hi with your hand|heiluta|vilkuta"),
+    ("bow", u"(?:take a )?bow|kumarra"),
+]
+_COMMAND_RES = [(name, re.compile(u"^(?:" + pat + u")" + _B, re.U)) for name, pat in _COMMAND_PATTERNS]
+
+
+def detect_voice_command(text, was_interrupt=False):
     """
-    Master Answering Pipeline:
-      1. Instant Cache for greetings (<50ms)
-      2. Check campus.json first -> AI formats raw campus.json data into a natural answer
-      3. General AI + web verification if not in campus.json
-      4. Offline fallbacks
+    Returns (command, extra):
+      ("stop", "")            -> stop talking and listen
+      ("ask", "<question>")   -> "leave it, tell me about the library" -> answer the new question
+      ("dance", "") etc.      -> physical action
+      (None, "")              -> normal question for the AI
     """
-    clean_q = re.sub(r'[^\w\s]', '', question).lower().strip()
+    raw_t = _to_unicode(text).lower().strip()
+    t = re.sub(u"[\"“”]", u"", raw_t)
+    t = re.sub(u"\\s+", u" ", t).strip(u" .!?,")
+    if not t:
+        return None, ""
 
-    # 1. Instant Cache
-    if clean_q in INSTANT_CACHE:
-        return INSTANT_CACHE[clean_q], "faq"
+    m = _STOP_RE.match(t)
+    if m:
+        after = raw_t[m.end():]
+        rest = _CONNECTOR_RE.sub(u"", t[m.end():].strip(u" ,.!?")).strip(u" ,.!?")
+        if not rest:
+            return "stop", ""
+        has_pause_or_conn = after.startswith((u",", u".", u"!", u"?")) or bool(_CONNECTOR_RE.match(t[m.end():].strip()))
+        if was_interrupt or _UNAMBIGUOUS_STOP_RE.match(t) or has_pause_or_conn:
+            if len(rest.split()) >= 2:
+                return "ask", rest.encode("utf-8")
+            return "stop", ""
 
-    # 2. Check campus.json FIRST (1,650 campus Q&As) and format with AI
-    campus_context = campus_db.get_context(question, top_k=8)
-    if campus_context:
-        db_reply = answer_from_database_with_ai(question, campus_context, lang)
-        if db_reply:
-            return db_reply, "faq"
-        # If AI API failed/offline, return best direct database match
-        match, _ = campus_db.get_best_match(question)
-        if match and not GROQ_API_KEY and not GEMINI_API_KEY:
-            return match[1], "faq"
-        print("[Laurimate] campus.json entries were not relevant to '{}' -> falling back to general AI".format(question))
+    core = _POLITE_RE.sub(u"", t).strip(u" ,.!?")
+    if not core or len(core.split()) > 9:
+        return None, ""
+    if any(core == q or core.startswith(q + u" ") for q in _QUESTION_STARTS):
+        return None, ""
+    for name, rx in _COMMAND_RES:
+        if rx.match(core):
+            return name, ""
+    return None, ""
 
-    # 3. General AI (with web verification when needed)
-    reply = answer_with_ai_then_verify(question, lang)
-    if reply:
-        return reply, "ai"
-    # 5. Direct Weather question check without AI
-    if any(w in clean_q for w in ["weather", "sää", "temperature", "lumi", "rain", "cold", "warm"]):
-        weather_info = get_live_weather()
-        if lang == "fi":
-            return "Täällä Leppävaarassa sää on tällä hetkellä: " + weather_info + ".", "weather"
-        else:
-            return "Currently in Leppävaara, the weather is " + weather_info + ".", "weather"
 
-    # 6. Direct Time question check without AI
-    if any(w in clean_q for w in ["time", "kello", "aika", "date", "päivä"]):
-        time_info = get_live_time_str(lang)
-        if lang == "fi":
-            return "Nyt on " + time_info + ".", "time"
-        else:
-            return "The current time is " + time_info + ".", "time"
-
-    # 7. Conversational Database Fallback
-    match, score = campus_db.get_best_match(question)
-    if match:
-        matched_q, matched_a = match
-        print("[Laurimate] Local DB Match (Score {}): {}".format(score, matched_a[:60]))
-        return matched_a, "faq"
-
-    # 8. Friendly General Fallback
-    if lang == "fi":
-        return (
-            "En valitettavasti tiedä tätä.",
-            "faq"
-        )
-    else:
-        return (
-            "Sorry, I do not have that information.",
-            "faq"
-        )
+def is_echo_of(transcript, spoken_text):
+    """True if an STT result is mostly Pepper's own last sentence (picked up as an echo)."""
+    tw = re.findall(r"\w+", _to_unicode(transcript).lower(), re.U)
+    sw = set(re.findall(r"\w+", _to_unicode(spoken_text).lower(), re.U))
+    if len(tw) < 3 or not sw:
+        return False
+    overlap = sum(1 for w in tw if w in sw) / float(len(tw))
+    return overlap >= 0.75
 
 
 # ==================================================================
-# Audio Voice Activity Detection (VAD) Listener
+# Audio Listener: 4-mic VAD + echo-aware barge-in
 # ==================================================================
+
+STATE_IDLE = "idle"           # waiting for speech
+STATE_RECORDING = "recording" # recording a question
+STATE_MUTED = "muted"         # thinking / moving
+STATE_SPEAKING = "speaking"   # Pepper is speaking a sentence
+STATE_GAP = "gap"             # short listening pause between sentences
+
 
 class SmoothAudioListener(ALModule):
     def __init__(self, name, tablet_proxy):
@@ -1545,29 +1583,64 @@ class SmoothAudioListener(ALModule):
             self.tts_proxy = None
         self.utterance_queue = Queue.Queue()
 
-        self.muted = False
-        self.pepper_speaking = False
-        self.speaking_started_at = 0.0
-        self.barge_in_echo_clear_until = 0.0
-        self.tts_echo_floor = 5500.0
-        self.barge_in_accum = 0.0
-        self.barge_in_triggered = False
+        self.multichannel = False
+        self.in_rate = SAMPLE_RATE
+        self._ratecv_state = None
 
-        self.is_recording = False
+        self.state = STATE_IDLE
         self.noise_floor = 350.0
+        self.last_rms = 0.0
+        self.last_voice_ts = 0.0
+        self.last_speaking_end = 0.0
 
         self.preroll = collections.deque()
         self.preroll_duration = 0.0
-
         self.recorded_frames = []
         self.speech_start_accum = 0.0
         self.silence_accum = 0.0
         self.total_recorded_duration = 0.0
+        self.active_speech_dur = 0.0
+        self.recording_from_barge = False
 
+        # Barge-in / echo model (persists across answers so it keeps improving)
+        self.barge_in_triggered = False
+        self.barge_in_accum = 0.0
+        self.barge_preroll = collections.deque()
+        self.barge_preroll_dur = 0.0
+        self.on_barge_abort = None
+        self.suppress_vad_until = 0.0
+        self.echo_clear_until = 0.0
+        self.seg_start = 0.0
+        self.tts_onset = None
+        self.echo_ref = 5500.0
+        self.echo_peak = 8500.0
+        self.sig = None
+        self.sig_frames = 0
+        self.sig_spread = 0.08
+        self.gap_started = 0.0
+        self._seg_stats = {"frames": 0, "max_rms": 0.0, "max_dist": 0.0}
+
+    # -------------------------------------------------------------
     def start(self):
-        self.audio.setClientPreferences(self.module_name, SAMPLE_RATE, AUDIO_CHANNEL, 0)
+        if USE_MULTICHANNEL:
+            try:
+                self.audio.setClientPreferences(self.module_name, MULTI_RATE, 0, 0)
+                self.audio.subscribe(self.module_name)
+                self.multichannel = True
+                self.in_rate = MULTI_RATE
+                print("[Laurimate] Audio subscribed: 4 microphones @ 48 kHz (echo-aware barge-in).")
+                return
+            except Exception as e:
+                print("[Laurimate] 4-mic mode unavailable ({}), using front mic.".format(e))
+                try:
+                    self.audio.unsubscribe(self.module_name)
+                except Exception:
+                    pass
+        self.audio.setClientPreferences(self.module_name, SAMPLE_RATE, MONO_CHANNEL_ENUM, 0)
         self.audio.subscribe(self.module_name)
-        print("[Laurimate] Audio stream subscribed (16 kHz, Front Mic, Smart Barge-In active).")
+        self.multichannel = False
+        self.in_rate = SAMPLE_RATE
+        print("[Laurimate] Audio subscribed: front microphone @ 16 kHz.")
 
     def stop(self):
         try:
@@ -1583,178 +1656,292 @@ class SmoothAudioListener(ALModule):
             except Exception:
                 break
 
+    def _clear_buffers(self):
+        self.preroll.clear()
+        self.preroll_duration = 0.0
+        self.recorded_frames = []
+        self.speech_start_accum = 0.0
+        self.silence_accum = 0.0
+        self.total_recorded_duration = 0.0
+        self.active_speech_dur = 0.0
+        self.barge_in_accum = 0.0
+        self.barge_preroll.clear()
+        self.barge_preroll_dur = 0.0
+
+    # ---------------- state control (called by the controller) ----------------
+    @property
+    def is_recording(self):
+        return self.state == STATE_RECORDING
+
+    @property
+    def muted(self):
+        return self.state == STATE_MUTED
+
+    @property
+    def pepper_speaking(self):
+        return self.state in (STATE_SPEAKING, STATE_GAP)
+
     def set_muted(self, muted):
-        self.muted = muted
         if muted:
-            self.pepper_speaking = False
-            self.is_recording = False
-            self.preroll.clear()
-            self.preroll_duration = 0.0
-            self.recorded_frames = []
-            self.speech_start_accum = 0.0
-            self.silence_accum = 0.0
-            self.barge_in_accum = 0.0
+            self.state = STATE_MUTED
+            self._clear_buffers()
+        elif self.state == STATE_MUTED:
+            self._clear_buffers()
+            self.state = STATE_IDLE
 
-    def set_pepper_speaking(self, speaking):
-        """
-        Enables/disables smart barge-in monitoring while Pepper is speaking an answer.
-        Never stops answering unless someone speaks loudly and continuously right to Pepper.
-        """
-        if speaking:
-            self.muted = False
-            self.is_recording = False
-            self.barge_in_triggered = False
-            self.barge_in_accum = 0.0
-            self.tts_echo_floor = 5500.0
-            self.speaking_started_at = time.time()
-            self.preroll.clear()
-            self.preroll_duration = 0.0
-            self.recorded_frames = []
-            self.speech_start_accum = 0.0
-            self.silence_accum = 0.0
-            self.pepper_speaking = True
-        else:
-            self.pepper_speaking = False
-            self.barge_in_accum = 0.0
-            if not self.is_recording:
-                self.preroll.clear()
-                self.preroll_duration = 0.0
-                self.speech_start_accum = 0.0
-                self.silence_accum = 0.0
+    def start_answer(self):
+        """Called once before an answer starts."""
+        self.barge_in_triggered = False
+        self.recording_from_barge = False
+        self.echo_clear_until = 0.0
 
-    def _is_voice_like_frame(self, buf, dur):
-        """Checks zero-crossing rate to distinguish human voice from thumps, bumps, or clicks."""
+    def begin_segment(self):
+        """Called right before each spoken sentence/segment."""
+        self._clear_buffers()
+        self.seg_start = time.time()
+        self.tts_onset = None
+        self._seg_stats = {"frames": 0, "max_rms": 0.0, "max_dist": 0.0}
+        self.state = STATE_SPEAKING
+
+    def begin_gap(self):
+        """Short listening pause between sentences (Pepper silent -> normal sensitivity)."""
+        if self.state == STATE_RECORDING:
+            return
+        st = self._seg_stats
+        if st["frames"]:
+            print("[Laurimate] Echo model: ref={:.0f} peak={:.0f} spread={:.2f} | segment max rms={:.0f} max dist={:.2f}".format(
+                self.echo_ref, self.echo_peak, self.sig_spread, st["max_rms"], st["max_dist"]))
+        self._clear_buffers()
+        self.gap_started = time.time()
+        self.state = STATE_GAP
+
+    def end_speaking(self):
+        if self.state != STATE_RECORDING:
+            self._clear_buffers()
+            self.state = STATE_IDLE
+        self.last_speaking_end = time.time()
+
+    def voice_active_recent(self, window=0.5):
+        return (time.time() - self.last_voice_ts) <= window
+
+    # ---------------- audio processing ----------------
+    def _is_voice_like(self, mono_buf, dur):
+        """Zero-crossing rate check: human voice vs thumps, bumps and clicks."""
         if dur <= 0:
             return False
         try:
-            crossings_per_sec = float(audioop.cross(buf, 2)) / dur
-            # Human speech fundamental + formants at 16kHz typically have 180..3200 zero-crossings/sec
-            return 160.0 <= crossings_per_sec <= 3400.0
+            cps = float(audioop.cross(mono_buf, 2)) / dur
+            return 160.0 <= cps <= 3400.0
         except Exception:
             return True
 
+    def _split_frame(self, buf, n_ch, n_samples):
+        """Returns (stt_mono_16k_bytes, stt_channel_rms, per_channel_rms_list)."""
+        if n_ch <= 1:
+            mono = buf
+            if self.in_rate != SAMPLE_RATE:
+                mono, self._ratecv_state = audioop.ratecv(buf, 2, 1, self.in_rate, SAMPLE_RATE, self._ratecv_state)
+            r = audioop.rms(buf, 2)
+            return mono, r, [r]
+        a = array.array('h')
+        a.fromstring(buf)
+        ch_bytes = [a[i::n_ch].tostring() for i in range(n_ch)]
+        ch_rms = [audioop.rms(c, 2) for c in ch_bytes]
+        idx = STT_CHANNEL_INDEX if STT_CHANNEL_INDEX < n_ch else 0
+        stt = ch_bytes[idx]
+        if self.in_rate != SAMPLE_RATE:
+            stt, self._ratecv_state = audioop.ratecv(stt, 2, 1, self.in_rate, SAMPLE_RATE, self._ratecv_state)
+        return stt, ch_rms[idx], ch_rms
+
+    @staticmethod
+    def _normalize(ch_rms):
+        s = float(sum(ch_rms))
+        if s <= 0:
+            return None
+        return [c / s for c in ch_rms]
+
     def processRemote(self, nbOfChannels, nbOfSamplesByChannel, timeStamp, inputBuffer):
-        if self.muted:
-            return
+        try:
+            self._process(int(nbOfChannels), int(nbOfSamplesByChannel), str(inputBuffer))
+        except Exception as e:
+            print("[Laurimate] Audio frame error: {}".format(e))
 
+    def _process(self, n_ch, n_samples, buf):
+        if self.state == STATE_MUTED:
+            return
         now_ts = time.time()
-        if now_ts < self.barge_in_echo_clear_until:
+        if now_ts < self.echo_clear_until:
+            return
+        if n_samples <= 0:
             return
 
-        buf = str(inputBuffer)
-        dur = float(nbOfChannels and nbOfSamplesByChannel) / float(SAMPLE_RATE)
-        rms = audioop.rms(buf, 2)
+        mono, rms, ch_rms = self._split_frame(buf, n_ch, n_samples)
+        dur = float(n_samples) / float(self.in_rate)
+        self.last_rms = rms
+        voice = self._is_voice_like(mono, dur)
 
-        # --------------------------------------------------------------
-        # Mode A: Pepper is currently speaking -> Barge-In on User Speech
-        # --------------------------------------------------------------
-        if self.pepper_speaking:
-            elapsed_speaking = now_ts - self.speaking_started_at
-            if elapsed_speaking < BARGE_IN_GRACE_S:
-                self.tts_echo_floor = min(max(self.tts_echo_floor * 0.85 + 0.15 * float(rms), 4500.0), 7500.0)
-                return
+        if self.state == STATE_SPEAKING:
+            self._process_speaking(now_ts, mono, rms, ch_rms, voice, dur)
+            return
 
-            barge_threshold = max(self.tts_echo_floor * 1.35, BARGE_IN_MIN_RMS)
-            is_voice = self._is_voice_like_frame(buf, dur)
+        if self.state == STATE_GAP and (now_ts - self.gap_started) < GAP_TAIL_IGNORE_S:
+            return
 
-            if rms > barge_threshold and is_voice:
-                self.barge_in_accum += dur
-                if self.barge_in_accum >= BARGE_IN_SUSTAIN_S:
-                    # Human speech interruption confirmed!
-                    # Stop TTS immediately and ignore 0.25s of audio so Pepper's own TTS words
-                    # are never recorded into the user's new question.
-                    self.pepper_speaking = False
-                    self.barge_in_triggered = True
-                    self.barge_in_accum = 0.0
-                    self.flush_queue()
-                    self.preroll.clear()
-                    self.preroll_duration = 0.0
+        self._process_vad(now_ts, mono, rms, voice, dur)
 
-                    if self.tts_proxy:
-                        try:
-                            self.tts_proxy.post.stopAll()
-                        except Exception:
-                            pass
-
-                    self.barge_in_echo_clear_until = time.time() + 0.25
-                    self.is_recording = True
-                    self.silence_accum = -0.75
-                    self.total_recorded_duration = 0.0
-                    self.recorded_frames = []
-
-                    set_listening(self.tablet)
-                    print("[Laurimate] Instant Barge-In Detected (RMS={:.0f}, BargeThresh={:.0f}) -> Interrupting answer & listening!".format(
-                        rms, barge_threshold
-                    ))
+    def _process_speaking(self, now_ts, mono, rms, ch_rms, voice, dur):
+        audible = rms > max(self.noise_floor * 3.0, 1200.0)
+        if self.tts_onset is None:
+            if audible or (now_ts - self.seg_start) > 1.5:
+                self.tts_onset = now_ts
             else:
-                self.barge_in_accum = max(0.0, self.barge_in_accum - dur * 2.4)
-                if rms < barge_threshold:
-                    self.tts_echo_floor = 0.94 * self.tts_echo_floor + 0.06 * float(rms)
-                    self.tts_echo_floor = min(max(self.tts_echo_floor, 4500.0), 7500.0)
+                return
+        since_onset = now_ts - self.tts_onset
+
+        v = self._normalize(ch_rms) if len(ch_rms) > 1 else None
+        dist = 0.0
+        front_rear_shift = 0.0
+        if v is not None and self.sig is not None:
+            dist = sum(abs(x - y) for x, y in zip(v, self.sig))
+            if len(v) >= 4 and len(self.sig) >= 4:
+                front_rear_shift = (v[STT_CHANNEL_INDEX] - v[3]) - (self.sig[STT_CHANNEL_INDEX] - self.sig[3])
+
+        st = self._seg_stats
+        st["frames"] += 1
+        st["max_rms"] = max(st["max_rms"], rms)
+        st["max_dist"] = max(st["max_dist"], dist)
+
+        candidate = False
+        reason = ""
+        if since_onset >= BARGE_WARMUP_S and voice:
+            energy_thr = max(self.echo_peak * BARGE_ENERGY_MARGIN, BARGE_IN_MIN_RMS)
+            if rms > energy_thr:
+                candidate, reason = True, "louder than own voice"
+            elif v is not None and self.sig_frames >= 35:
+                dist_thr = max(BARGE_SIG_MIN_DIST, self.sig_spread * 3.0)
+                if dist > dist_thr and front_rear_shift >= 0.04 and rms > max(self.echo_ref * 1.20, self.noise_floor * 4.5, 2500.0):
+                    candidate, reason = True, "front speaker voice"
+
+        if candidate:
+            self.barge_in_accum += dur
+            self.barge_preroll.append((mono, dur))
+            self.barge_preroll_dur += dur
+            while self.barge_preroll_dur > 0.45 and self.barge_preroll:
+                _, old_d = self.barge_preroll.popleft()
+                self.barge_preroll_dur -= old_d
+            if self.barge_in_accum >= BARGE_IN_SUSTAIN_S:
+                self._trigger_barge_in("{} (rms={:.0f}, peak={:.0f}, dist={:.2f})".format(reason, rms, self.echo_peak, dist))
             return
 
-        # --------------------------------------------------------------
-        # Mode B: Standard Idle / Full-Question Recording VAD
-        #   Uses dual-threshold hysteresis so Pepper listens to the
-        #   WHOLE question and never splits words mid-sentence!
-        # --------------------------------------------------------------
+        self.barge_in_accum = max(0.0, self.barge_in_accum - dur * 1.5)
+        if self.barge_in_accum <= 0.0 and self.barge_preroll:
+            self.barge_preroll.clear()
+            self.barge_preroll_dur = 0.0
+        if audible:
+            # Learn Pepper's own voice: loudness + 4-mic fingerprint
+            if self.sig is None:
+                self.echo_ref = float(rms)
+                self.echo_peak = max(float(rms) * 1.3, 3000.0)
+                self.sig = list(v) if v is not None else None
+            else:
+                self.echo_ref = 0.97 * self.echo_ref + 0.03 * rms
+                self.echo_peak = max(rms, self.echo_peak * 0.985, self.echo_ref * 1.3, 3000.0)
+            if v is not None:
+                if self.sig_frames > 0:
+                    self.sig_spread = 0.95 * self.sig_spread + 0.05 * dist
+                    self.sig = [0.95 * s + 0.05 * x for s, x in zip(self.sig, v)]
+                self.sig_frames += 1
+
+    def _trigger_barge_in(self, reason):
+        self.barge_in_triggered = True
+        self.recording_from_barge = True
+        kept = list(self.barge_preroll)
+        if self.tts_proxy:
+            try:
+                self.tts_proxy.post.stopAll()
+            except Exception:
+                pass
+        self._clear_buffers()
+        self.recorded_frames = [b[0] for b in kept]
+        self.total_recorded_duration = sum(b[1] for b in kept)
+        self.active_speech_dur = self.total_recorded_duration
+        self.echo_clear_until = time.time() + 0.14
+        self.silence_accum = -0.4
+        self.state = STATE_RECORDING
+        self.last_voice_ts = time.time()
+        set_listening(self.tablet)
+        print("[Laurimate] Barge-in: {} -> stopping answer and listening.".format(reason))
+
+    def _process_vad(self, now_ts, mono, rms, voice, dur):
         start_threshold = max(self.noise_floor * 2.3, 650.0)
-        hold_threshold  = max(self.noise_floor * 1.45, 380.0)
+        hold_threshold = max(self.noise_floor * 1.45, 380.0)
 
-        if not self.is_recording:
-            self.noise_floor = 0.96 * self.noise_floor + 0.04 * float(rms)
-            self.noise_floor = min(max(self.noise_floor, 150.0), 1200.0)
+        if voice and rms > start_threshold:
+            self.last_voice_ts = now_ts
 
-            self.preroll.append((buf, dur))
+        if self.state != STATE_RECORDING:
+            if now_ts < self.suppress_vad_until:
+                return
+            if self.state == STATE_IDLE:
+                self.noise_floor = 0.96 * self.noise_floor + 0.04 * float(rms)
+                self.noise_floor = min(max(self.noise_floor, 150.0), 1200.0)
+
+            self.preroll.append((mono, dur))
             self.preroll_duration += dur
             while self.preroll_duration > PREROLL_SECONDS and self.preroll:
-                old_buf, old_dur = self.preroll.popleft()
+                _, old_dur = self.preroll.popleft()
                 self.preroll_duration -= old_dur
 
-            if rms > start_threshold and self._is_voice_like_frame(buf, dur):
+            if rms > start_threshold and voice:
                 self.speech_start_accum += dur
                 if self.speech_start_accum >= START_THRESHOLD_S:
-                    self.is_recording = True
-                    self.silence_accum = 0.0
-                    self.total_recorded_duration = 0.0
+                    from_gap = (self.state == STATE_GAP)
                     self.recorded_frames = [b[0] for b in self.preroll]
-                    for b in self.preroll:
-                        self.total_recorded_duration += b[1]
+                    self.total_recorded_duration = sum(b[1] for b in self.preroll)
+                    self.active_speech_dur = self.speech_start_accum
+                    self.silence_accum = 0.0
+                    self.state = STATE_RECORDING
+                    if from_gap:
+                        self.barge_in_triggered = True
+                        self.recording_from_barge = True
+                        print("[Laurimate] Voice during sentence pause (RMS={:.0f}) -> interrupting and listening.".format(rms))
+                    else:
+                        print("[Laurimate] Speech detected (RMS={:.0f}, StartThresh={:.0f}) -> Listening...".format(rms, start_threshold))
                     set_listening(self.tablet)
-                    print("[Laurimate] Speech detected (RMS={:.0f}, StartThresh={:.0f}) -> Listening to full question...".format(rms, start_threshold))
             else:
                 self.speech_start_accum = max(0.0, self.speech_start_accum - dur * 1.5)
+            return
 
+        # Recording a question
+        self.recorded_frames.append(mono)
+        self.total_recorded_duration += dur
+        if rms < hold_threshold:
+            self.silence_accum += dur
         else:
-            self.recorded_frames.append(buf)
-            self.total_recorded_duration += dur
+            self.silence_accum = min(self.silence_accum, 0.0)
+            self.active_speech_dur += dur
 
-            # Hysteresis: once speaking has started, any voice energy above hold_threshold resets silence timer
-            if rms < hold_threshold:
-                self.silence_accum += dur
+        if self.silence_accum >= SILENCE_TIMEOUT_S or self.total_recorded_duration >= MAX_RECORD_SEC:
+            active_speech = self.active_speech_dur
+            min_needed = MIN_BARGE_SPEECH_S if self.recording_from_barge else MIN_SPEECH_SEC
+            frames = self.recorded_frames
+            self._clear_buffers()
+            if active_speech >= min_needed:
+                self.state = STATE_MUTED   # thinking: room noise can't trigger anything
+                set_thinking(self.tablet)
+                print("[Laurimate] Question complete ({:.1f}s speech) -> Processing...".format(active_speech))
+                self.utterance_queue.put(self._pcm_to_wav("".join(frames)))
             else:
-                self.silence_accum = max(0.0, min(self.silence_accum, 0.0))
-
-            if self.silence_accum >= SILENCE_TIMEOUT_S or self.total_recorded_duration >= MAX_RECORD_SEC:
-                self.is_recording = False
-                active_speech_dur = self.total_recorded_duration - max(0.0, self.silence_accum)
-
-                if active_speech_dur >= MIN_SPEECH_SEC:
-                    # Mute listener while Pepper is Thinking/Processing so room noises never cancel the answer!
-                    self.muted = True
-                    set_thinking(self.tablet)
-                    print("[Laurimate] Full question complete ({:.1f}s speech) -> Processing...".format(active_speech_dur))
-                    wav_data = self._pcm_to_wav("".join(self.recorded_frames))
-                    self.utterance_queue.put(wav_data)
+                print("[Laurimate] Sound too short ({:.2f}s) -> Ignored.".format(active_speech))
+                self.state = STATE_IDLE
+                if self.recording_from_barge and self.on_barge_abort:
+                    try:
+                        self.on_barge_abort()
+                    except Exception:
+                        set_welcome(self.tablet)
                 else:
-                    print("[Laurimate] Sound too short ({:.2f}s) -> Ignored.".format(active_speech_dur))
                     set_welcome(self.tablet)
-
-                self.preroll.clear()
-                self.preroll_duration = 0.0
-                self.recorded_frames = []
-                self.silence_accum = 0.0
-                self.speech_start_accum = 0.0
+            self.recording_from_barge = False
 
     def _pcm_to_wav(self, pcm_bytes):
         out = StringIO.StringIO()
@@ -1768,30 +1955,276 @@ class SmoothAudioListener(ALModule):
 
 
 # ==================================================================
+# Speaker Tracker: face the person who is speaking (head + body)
+# ==================================================================
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def _wrap_angle(a):
+    while a > math.pi:
+        a -= 2.0 * math.pi
+    while a < -math.pi:
+        a += 2.0 * math.pi
+    return a
+
+
+class SpeakerTracker(object):
+    """
+    Uses ALSoundLocalization, but only reacts when Laurimate's own listener confirms
+    a real voice (not fan noise, clicks or Pepper's own speech). Small offsets turn the
+    head; larger offsets smoothly rotate the whole body (if the wheels are free).
+    """
+
+    def __init__(self, motion, memory, listener):
+        self.motion = motion
+        self.memory = memory
+        self.listener = listener
+        self.running = False
+        self.paused_until = 0.0
+        self.busy = False
+        self.last_event_ts = None
+        self.last_dir = None          # robot-frame direction of the last speaker (rad)
+        self.last_dir_time = 0.0
+        self.last_body_turn = 0.0
+        self.pending_body_dir = None
+        self.pending_body_ts = 0.0
+        self.sl = None
+        try:
+            self.sl = ALProxy("ALSoundLocalization", PEPPER_IP, PEPPER_PORT)
+            try:
+                self.sl.setParameter("Sensitivity", 0.75)
+            except Exception:
+                pass
+            self.sl.subscribe("LaurimateTracker")
+            print("[Laurimate] Sound localization active (face the speaker).")
+        except Exception as e:
+            print("[Laurimate] Sound localization unavailable: {}".format(e))
+            self.sl = None
+
+    def start(self):
+        if not self.sl or not self.memory:
+            return
+        self.running = True
+        th = threading.Thread(target=self._loop)
+        th.daemon = True
+        th.start()
+
+    def stop(self):
+        self.running = False
+        try:
+            if self.sl:
+                self.sl.unsubscribe("LaurimateTracker")
+        except Exception:
+            pass
+
+    def pause(self, seconds):
+        self.paused_until = max(self.paused_until, time.time() + seconds)
+
+    def base_locked(self):
+        try:
+            v = self.memory.getData("Device/SubDeviceList/Platform/ILS/Sensor/Value")
+            return bool(v and float(v) > 0.5)
+        except Exception:
+            return False
+
+    def look(self, yaw, pitch=HEAD_NEUTRAL_PITCH, speed=0.12):
+        try:
+            self.motion.setAngles(["HeadYaw", "HeadPitch"], [_clamp(yaw, -0.85, 0.85), _clamp(pitch, -0.40, 0.25)], speed)
+        except Exception:
+            pass
+
+    def return_to_neutral(self):
+        self.look(0.0, HEAD_NEUTRAL_PITCH, 0.08)
+
+    def look_at_last_speaker(self):
+        if self.last_dir is not None and (time.time() - self.last_dir_time) < 20.0:
+            self.look(_clamp(self.last_dir, -0.85, 0.85))
+        else:
+            self.return_to_neutral()
+
+    def turn_body_toward(self, direction, reason=""):
+        """Rotates the base by `direction` (robot frame), keeping the eyes on the person."""
+        if abs(direction) < 0.05:
+            return True
+        if self.base_locked():
+            print("[Laurimate] Wheels locked (charging flap open) -> head only.")
+            self.look(_clamp(direction, -0.85, 0.85))
+            return False
+        try:
+            self.busy = True
+            self.last_body_turn = time.time()
+            if self.listener.state == STATE_IDLE:
+                self.listener.suppress_vad_until = time.time() + 2.5
+            try:
+                self.motion.setOrthogonalSecurityDistance(0.20)
+                self.motion.setTangentialSecurityDistance(0.08)
+            except Exception:
+                pass
+            print("[Laurimate] Turning body {:.0f} deg toward speaker {}".format(math.degrees(direction), reason))
+            self.motion.moveInit()
+            self.motion.post.moveTo(0.0, 0.0, direction)
+            self.look(0.0, HEAD_NEUTRAL_PITCH, 0.07)
+            t0 = time.time()
+            time.sleep(0.2)
+            while time.time() - t0 < 6.0:
+                try:
+                    if not self.motion.moveIsActive():
+                        break
+                except Exception:
+                    break
+                time.sleep(0.1)
+            self.last_dir = 0.0
+            self.last_dir_time = time.time()
+            return True
+        except Exception as e:
+            print("[Laurimate] Body turn note: {}".format(e))
+            return False
+        finally:
+            self.busy = False
+            self.pause(0.8)
+
+    def _loop(self):
+        while self.running:
+            time.sleep(0.08)
+            try:
+                self._step()
+            except Exception as e:
+                print("[Laurimate] Tracker note: {}".format(e))
+                time.sleep(1.0)
+
+    def _step(self):
+        now = time.time()
+        if now < self.paused_until or self.busy or os.path.exists(KIDS_FLAG):
+            return
+        st = self.listener.state
+
+        # Execute deferred body turn cleanly while mic is muted (thinking) or idle
+        if self.pending_body_dir is not None and st in (STATE_MUTED, STATE_IDLE):
+            p_dir = self.pending_body_dir
+            p_age = now - self.pending_body_ts
+            self.pending_body_dir = None
+            if p_age <= 5.0 and abs(p_dir) > TRACK_BODY_TURN_RAD and (now - self.last_body_turn) > TRACK_BODY_COOLDOWN:
+                self.turn_body_toward(p_dir, "(deferred)")
+                return
+
+        data = self.memory.getData("ALSoundLocalization/SoundLocated")
+        if not data or len(data) < 2:
+            return
+        ts = tuple(data[0])
+        if ts == self.last_event_ts:
+            return
+        first = self.last_event_ts is None
+        self.last_event_ts = ts
+        if first:
+            return
+
+        if st not in (STATE_IDLE, STATE_RECORDING):
+            return
+        if now - self.listener.last_speaking_end < 0.6:
+            return
+        if not self.listener.voice_active_recent(0.5):
+            return
+
+        azimuth, elevation, confidence = float(data[1][0]), float(data[1][1]), float(data[1][2])
+        if confidence < TRACK_MIN_CONFIDENCE:
+            return
+        head_yaw_robot = 0.0
+        try:
+            head_yaw_robot = float(data[3][5])
+        except Exception:
+            try:
+                head_yaw_robot = float(self.motion.getAngles("HeadYaw", True)[0])
+            except Exception:
+                pass
+        direction = _wrap_angle(azimuth + head_yaw_robot)
+        self.last_dir = direction
+        self.last_dir_time = now
+
+        # Always turn the head smoothly right away; defer wheel turn while actively recording STT audio
+        target_yaw = _clamp(direction, -0.85, 0.85)
+        try:
+            cur_yaw = float(self.motion.getAngles("HeadYaw", True)[0])
+        except Exception:
+            cur_yaw = 0.0
+        if abs(target_yaw - cur_yaw) > TRACK_HEAD_DEADBAND:
+            self.look(target_yaw, HEAD_NEUTRAL_PITCH, 0.14)
+
+        if abs(direction) > TRACK_BODY_TURN_RAD and (now - self.last_body_turn) > TRACK_BODY_COOLDOWN and not self.base_locked():
+            if st == STATE_RECORDING:
+                self.pending_body_dir = direction
+                self.pending_body_ts = now
+            else:
+                self.turn_body_toward(direction, "(conf={:.2f})".format(confidence))
+
+
+# ==================================================================
 # Main Conversation Controller
 # ==================================================================
+
+DANCE_SONGS = [
+    "/tmp/kids_edm_festival_v2.wav", "/tmp/kids_electro_funk_v2.wav", "/tmp/kids_hyper_arcade_v2.wav",
+    "/tmp/kids_party_song.wav",
+    "/home/nao/.local/share/PackageManager/apps/boot-config/sounds/wait_music_update.ogg",
+]
+
+CMD_PHRASES = {
+    "turn_around": (["Sure, turning around!", "Okay, here I turn!"], ["Selvä, käännyn ympäri!"]),
+    "spin":        (["Wheee, here I go!", "One full spin, coming up!"], ["Jee, pyörähdän!"]),
+    "turn_left":   (["Turning left."], ["Käännyn vasemmalle."]),
+    "turn_right":  (["Turning right."], ["Käännyn oikealle."]),
+    "face_me":     (["There you are!", "I'm looking at you now."], ["Siinä sinä olet!"]),
+    "dance":       (["Let's dance!", "Oh, I love dancing! Music on!", "Watch my moves!"], ["Tanssitaan!", "Musiikki päälle!"]),
+    "wave":        (["Hello there!", "Hi! Nice to see you!"], ["Hei vaan!", "Moikka!"]),
+    "bow":         (["Thank you, thank you!"], ["Kiitos, kiitos!"]),
+    "stop":        (["Okay.", "Sure, I'll stop.", "Alright."], ["Selvä.", "Okei."]),
+    "kids_mode":   (["Starting kids mode. Let's have some fun!"], ["Käynnistän lasten tilan. Pidetään hauskaa!"]),
+    "locked":      (["My wheels are locked right now, so I can only turn my head."],
+                    ["Pyöräni ovat lukossa, joten voin kääntää vain päätäni."]),
+}
+
+
+def _cmd_phrase(key, lang):
+    en, fi = CMD_PHRASES.get(key, ([""], [""]))
+    return random.choice(fi if lang == "fi" else en)
+
 
 class LaurimateController(object):
     def __init__(self, tablet, listener):
         self.tablet = tablet
         self.listener = listener
+        self.tracker = None
 
         self.tts = ALProxy("ALTextToSpeech", PEPPER_IP, PEPPER_PORT)
         try:
-            self.tts.setVolume(0.75)
+            self.tts.setVolume(TTS_VOLUME)
         except Exception:
             pass
         self.animated_speech = ALProxy("ALAnimatedSpeech", PEPPER_IP, PEPPER_PORT)
         self.animation_player = ALProxy("ALAnimationPlayer", PEPPER_IP, PEPPER_PORT)
-        try:
-            self.motion = ALProxy("ALMotion", PEPPER_IP, PEPPER_PORT)
-        except Exception:
-            self.motion = None
+        self.motion = self._proxy("ALMotion")
+        self.memory = self._proxy("ALMemory")
+        self.leds = self._proxy("ALLeds")
+        self.audio_player = self._proxy("ALAudioPlayer")
+        self.posture = self._proxy("ALRobotPosture")
 
         self.session_active = False
         self.idle_timer = None
         self.running = True
         self.recent_gestures = collections.deque(maxlen=6)
+        self.last_spoken = ""
+        self.last_answer_info = None
+        self.last_interrupted = False
+        self.listener.on_barge_abort = self._on_barge_abort
+
+    @staticmethod
+    def _proxy(name):
+        try:
+            return ALProxy(name, PEPPER_IP, PEPPER_PORT)
+        except Exception as e:
+            print("[Laurimate] {} unavailable: {}".format(name, e))
+            return None
 
     def _pick_unique_gesture(self, pool):
         """Picks a gesture from pool without repeating any of the last 6 gestures used."""
@@ -1883,8 +2316,8 @@ class LaurimateController(object):
         if not clean_ans:
             return ""
 
-        # Split answer into sentences while keeping punctuation
-        raw_sentences = [s.strip() for s in re.findall(r'[^.!?]+[.!?]?', clean_ans) if s.strip()]
+        # Split answer into sentences while keeping decimals and domains like 5.5 or laurea.fi intact
+        raw_sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', clean_ans) if s.strip()]
         if not raw_sentences:
             raw_sentences = [clean_ans]
 
@@ -1915,6 +2348,15 @@ class LaurimateController(object):
 
         return " ".join(annotated_parts)
 
+    def _on_barge_abort(self):
+        if self.last_answer_info:
+            q, a, src = self.last_answer_info
+            set_answer(self.tablet, q, a, src)
+        elif not self.session_active:
+            set_welcome(self.tablet)
+        else:
+            set_welcome(self.tablet)
+
     def _reset_idle_timer(self):
         if self.idle_timer:
             self.idle_timer.cancel()
@@ -1928,97 +2370,137 @@ class LaurimateController(object):
             self.idle_timer = None
 
     def _on_idle_timeout(self):
+        if self.listener.state != STATE_IDLE:
+            self._reset_idle_timer()
+            return
         self.session_active = False
         print("[Laurimate] Idle timeout ({}s) -> Returning to welcome screen.".format(IDLE_SESSION_SEC))
         clear_conversation_memory()
         set_welcome(self.tablet)
+        if self.tracker:
+            self.tracker.return_to_neutral()
+
+    def _set_language(self, lang):
+        try:
+            self.tts.setLanguage("Finnish" if "fi" in lang.lower() else "English")
+        except Exception:
+            pass
+        try:
+            self.tts.setVolume(TTS_VOLUME)
+        except Exception:
+            pass
+
+    def _speech_segments(self, answer, max_words=14):
+        """Groups sentences into short segments; Pepper listens briefly between segments."""
+        sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', answer) if s.strip()]
+        if not sentences:
+            return [answer]
+        segments, cur = [], ""
+        for s in sentences:
+            if cur and len((cur + " " + s).split()) > max_words:
+                segments.append(cur)
+                cur = s
+            else:
+                cur = (cur + " " + s).strip()
+        if cur:
+            segments.append(cur)
+        return segments
+
+    def _stop_speech_now(self):
+        try:
+            self.tts.stopAll()
+        except Exception:
+            pass
+        try:
+            self.animation_player.stopAll()
+        except Exception:
+            pass
+
+    def _listen_gap(self):
+        """Pepper is silent for a moment; a person starting to talk takes the turn."""
+        self.listener.begin_gap()
+        t0 = time.time()
+        deadline = t0 + GAP_LISTEN_S
+        while time.time() < deadline:
+            if self.listener.barge_in_triggered:
+                return True
+            if self.listener.speech_start_accum > 0.04:
+                deadline = min(t0 + GAP_CONFIRM_MAX_S, max(deadline, time.time() + 0.12))
+            time.sleep(0.02)
+        return self.listener.barge_in_triggered
 
     def speak_and_show(self, question, answer, lang="en", source="ai", gesture=None):
         self._cancel_idle_timer()
-
-        # 1. Enable smart barge-in mode (ignores Pepper's own voice & small noises,
-        #    but interrupts immediately if a person speaks directly to Pepper)
-        self.listener.set_pepper_speaking(True)
-
-        # 2. Set TTS language
-        if "fi" in lang.lower():
-            try: self.tts.setLanguage("Finnish")
-            except Exception: pass
-        else:
-            try: self.tts.setLanguage("English")
-            except Exception: pass
-
-        # 3. Update tablet UI
+        self._set_language(lang)
+        answer = to_utf8(answer).strip()
+        self.last_answer_info = (question, answer, source)
         set_answer(self.tablet, question, answer, source)
 
-        # 4. Speak with multi-sentence natural hand gestures in an interruptible worker thread
-        spoken_text = self.build_annotated_speech(question, answer, fallback_gesture=gesture)
-        print("[Laurimate] Animated Speech with Natural Hand Signs: {}".format(spoken_text[:140]))
+        speak_text = clean_for_speech(answer)
+        segments = self._speech_segments(speak_text)
+        print("[Laurimate] Speaking {} segment(s): {}".format(len(segments), speak_text[:140]))
 
-        def _do_speak():
-            try:
-                self.animated_speech.say(spoken_text)
-            except Exception as e:
-                if not self.listener.barge_in_triggered:
-                    print("[Laurimate] Animated speech fallback: {}".format(e))
-                    if gesture:
-                        play_gesture_async(self.animation_player, gesture)
+        self.listener.start_answer()
+        interrupted = False
+        try:
+            for idx, seg in enumerate(segments):
+                if idx > 0 and self._listen_gap():
+                    interrupted = True
+                    break
+                annotated = self.build_annotated_speech(question, seg, fallback_gesture=gesture if idx == 0 else None)
+                self.listener.begin_segment()
+
+                def _do_speak(txt=annotated, plain=seg):
                     try:
-                        self.tts.say(answer)
-                    except Exception:
-                        pass
+                        self.animated_speech.say(txt)
+                    except Exception as e:
+                        if not self.listener.barge_in_triggered:
+                            print("[Laurimate] Animated speech fallback: {}".format(e))
+                            try:
+                                self.tts.say(plain)
+                            except Exception:
+                                pass
 
-        speech_th = threading.Thread(target=_do_speak)
-        speech_th.daemon = True
-        speech_th.start()
-
-        last_head_lock = 0.0
-        while speech_th.is_alive():
-            if self.listener.barge_in_triggered or self.listener.is_recording:
-                print("[Laurimate] Interrupted by user speech -> Stopping current answer immediately.")
-                try:
-                    self.tts.stopAll()
-                except Exception:
-                    pass
-                try:
-                    self.animation_player.stopAll()
-                except Exception:
-                    pass
-                break
-            # Keep head looking straight forward and UP (-0.35 rad = ~20 deg up) at the person speaking,
-            # overriding any gesture timeline that tries to drop the head down or turn it sideways.
-            now_t = time.time()
-            if self.motion and (now_t - last_head_lock) >= 0.25:
-                last_head_lock = now_t
-                try:
-                    self.motion.setAngles(["HeadYaw", "HeadPitch"], [0.0, -0.35], 0.15)
-                except Exception:
-                    pass
-            time.sleep(0.04)
-
-        # If interrupted by real user speech, listener is already recording the new question; exit right away!
-        if self.listener.barge_in_triggered or self.listener.is_recording:
-            if self.motion:
-                try:
-                    self.motion.setAngles(["HeadYaw", "HeadPitch"], [0.0, -0.35], 0.15)
-                except Exception:
-                    pass
+                th = threading.Thread(target=_do_speak)
+                th.daemon = True
+                th.start()
+                while th.is_alive():
+                    if self.listener.barge_in_triggered:
+                        self._stop_speech_now()
+                        th.join(0.4)
+                        interrupted = True
+                        break
+                    time.sleep(0.03)
+                if interrupted or self.listener.barge_in_triggered:
+                    interrupted = True
+                    break
+        finally:
+            self.last_spoken = speak_text
+            self.last_interrupted = interrupted
+            if not interrupted:
+                # Let the echo tail die out before listening again
+                self.listener.set_muted(True)
+                time.sleep(0.35)
+                self.listener.set_muted(False)
+                self.listener.end_speaking()
+                if self.tracker:
+                    self.tracker.look_at_last_speaker()
+            else:
+                self.listener.last_speaking_end = time.time()
+                print("[Laurimate] Answer interrupted by the user.")
             self.session_active = True
-            return
+            self._reset_idle_timer()
 
-        # 5. Normal completion: gently lock head looking UP at front person while still muted, then wait 0.45s for motors/echo to settle
+    def say_short(self, text, lang="en"):
+        """Short spoken reply without barge-in (acknowledgements, command phrases)."""
+        if not text:
+            return
+        self._set_language(lang)
         self.listener.set_muted(True)
         try:
-            self.motion.setAngles(["HeadYaw", "HeadPitch"], [0.0, -0.35], 0.14)
+            self.tts.say(to_utf8(text))
         except Exception:
             pass
-        time.sleep(0.45)
-        self.listener.set_pepper_speaking(False)
-        self.listener.set_muted(False)
-
-        # 6. Session stays alive
-        self.session_active = True
-        self._reset_idle_timer()
 
     def select_gesture(self, text):
         words = set(re.findall(r'[\w\xc3\xa4\xc3\xb6\xc3\xa5]+', to_utf8(text).lower()))
@@ -2034,6 +2516,168 @@ class LaurimateController(object):
             return GESTURE_NO
         return GESTURE_EXPLAIN
 
+    # ---------------------------------------------------------------
+    # Physical voice commands
+    # ---------------------------------------------------------------
+    def _base_locked(self):
+        if self.tracker:
+            return self.tracker.base_locked()
+        try:
+            v = self.memory.getData("Device/SubDeviceList/Platform/ILS/Sensor/Value")
+            return bool(v and float(v) > 0.5)
+        except Exception:
+            return False
+
+    def _turn_base(self, theta):
+        """Rotates Pepper in place. Returns False if the wheels are locked or the move failed."""
+        if self._base_locked() or not self.motion:
+            return False
+        try:
+            try:
+                self.motion.setOrthogonalSecurityDistance(0.20)
+                self.motion.setTangentialSecurityDistance(0.08)
+            except Exception:
+                pass
+            self.motion.moveInit()
+            ok = self.motion.moveTo(0.0, 0.0, theta)
+            return ok is None or bool(ok)
+        except Exception as e:
+            print("[Laurimate] Turn note: {}".format(e))
+            return False
+
+    def _dance(self):
+        song_task = None
+        try:
+            if self.leds:
+                self.leds.post.rasta(14.0)
+        except Exception:
+            pass
+        if self.audio_player:
+            for p in DANCE_SONGS:
+                if os.path.exists(p):
+                    try:
+                        song_task = self.audio_player.post.playFile(p)
+                        break
+                    except Exception:
+                        continue
+        try:
+            self.animation_player.run("animations/Stand/Waiting/FunnyDancer_1")
+        except Exception:
+            pass
+        try:
+            names = ["LShoulderPitch", "RShoulderPitch", "LShoulderRoll", "RShoulderRoll",
+                     "LElbowRoll", "RElbowRoll", "HipRoll", "HeadYaw", "HeadPitch"]
+            pose_left = [-0.4, 1.1, 0.45, -0.1, -1.1, 0.4, 0.16, 0.45, -0.15]
+            pose_right = [1.1, -0.4, 0.1, -0.45, -0.4, 1.1, -0.16, -0.45, -0.15]
+            for _ in range(3):
+                self.motion.angleInterpolationWithSpeed(names, pose_left, 0.55)
+                self.motion.angleInterpolationWithSpeed(names, pose_right, 0.55)
+            pop_names = ["LShoulderPitch", "RShoulderPitch", "LElbowYaw", "RElbowYaw", "LElbowRoll", "RElbowRoll", "HeadYaw", "HipPitch"]
+            for pose in ([0.0, 1.4, -1.5, 1.5, -1.5, 0.2, 0.5, -0.08],
+                         [1.4, 0.0, -1.5, 1.5, -0.2, 1.5, -0.5, -0.08],
+                         [0.0, 0.0, 0.0, 0.0, -1.5, 1.5, 0.0, -0.18],
+                         [0.5, 0.5, -1.2, 1.2, -0.4, 0.4, 0.0, 0.0]):
+                self.motion.angleInterpolationWithSpeed(pop_names, pose, 0.6)
+            if not self._base_locked():
+                self.motion.moveTo(0.0, 0.0, 0.5)
+                self.motion.moveTo(0.0, 0.0, -0.5)
+        except Exception as e:
+            print("[Laurimate] Dance note: {}".format(e))
+        finally:
+            try:
+                if self.audio_player:
+                    self.audio_player.stopAll()
+            except Exception:
+                pass
+            try:
+                if self.leds:
+                    self.leds.reset("AllLeds")
+            except Exception:
+                pass
+            try:
+                if self.posture:
+                    self.posture.goToPosture("StandInit", 0.6)
+            except Exception:
+                pass
+
+    def _start_kids_mode(self, lang):
+        kids = os.path.join(LAURIMATE_DIR, "kids_fun.py")
+        if not os.path.exists(kids):
+            self.say_short("Sorry, kids mode is not installed on me." if lang != "fi" else "Anteeksi, lasten tilaa ei ole asennettu.", lang)
+            return
+        print("[Laurimate] Voice command -> starting Kids Mode (kids_fun.py init).")
+        try:
+            subprocess.Popen(["/usr/bin/python2.7", kids, "init"], cwd=LAURIMATE_DIR,
+                             stdout=open(os.devnull, "w"), stderr=open(os.devnull, "w"),
+                             close_fds=True, preexec_fn=getattr(os, "setsid", None))
+        except Exception as e:
+            print("[Laurimate] Kids mode start error: {}".format(e))
+
+    def do_command(self, cmd, lang, transcript):
+        """Executes a voice command safely (mic muted, tracker paused)."""
+        self._cancel_idle_timer()
+        if self.tracker:
+            self.tracker.pause(30.0)
+        caption = _cmd_phrase(cmd, lang) if cmd != "locked" else ""
+        set_answer(self.tablet, transcript, caption, "ai")
+        try:
+            if cmd == "stop":
+                self.say_short(caption, lang)
+            elif cmd in ("turn_around", "spin", "turn_left", "turn_right", "face_me"):
+                theta = {"turn_around": math.pi, "turn_left": math.pi / 2.0, "turn_right": -math.pi / 2.0}.get(cmd)
+                if cmd == "face_me":
+                    d = self.tracker.last_dir if (self.tracker and self.tracker.last_dir is not None and
+                                                  time.time() - self.tracker.last_dir_time < 10.0) else 0.0
+                    theta = d
+                self.say_short(caption, lang)
+                if cmd == "spin":
+                    ok = self._turn_base(math.pi) and self._turn_base(math.pi)
+                elif abs(theta) < 0.15:
+                    ok = True
+                    if self.tracker:
+                        self.tracker.look(0.0)
+                else:
+                    ok = self._turn_base(theta)
+                if not ok:
+                    if self.tracker and cmd in ("turn_left", "turn_right", "face_me"):
+                        self.tracker.look(_clamp(theta or 0.0, -0.85, 0.85))
+                    if self._base_locked():
+                        self.say_short(_cmd_phrase("locked", lang), lang)
+                    else:
+                        msg = "I couldn't turn safely because something is in the way." if lang != "fi" else "En voinut kääntyä turvallisesti, koska tiellä on este."
+                        self.say_short(msg, lang)
+                elif self.tracker:
+                    self.tracker.last_dir = 0.0
+                    self.tracker.last_dir_time = time.time()
+                    self.tracker.look(0.0)
+            elif cmd == "dance":
+                self.say_short(caption, lang)
+                self._dance()
+            elif cmd == "wave":
+                play_gesture_async(self.animation_player, GESTURE_WAVE)
+                self.say_short(caption, lang)
+                time.sleep(1.2)
+            elif cmd == "bow":
+                self.say_short(caption, lang)
+                try:
+                    self.animation_player.run("animations/Stand/Gestures/BowShort_1")
+                except Exception:
+                    pass
+            elif cmd == "kids_mode":
+                self.say_short(caption, lang)
+                self._start_kids_mode(lang)
+            remember_exchange(transcript, caption or cmd)
+        finally:
+            time.sleep(0.3)
+            self.listener.set_muted(False)
+            self.listener.end_speaking()
+            if self.tracker:
+                self.tracker.pending_body_dir = None
+                self.tracker.paused_until = time.time() + 0.8
+            self.session_active = True
+            self._reset_idle_timer()
+
+    # ---------------------------------------------------------------
     def run_loop(self):
         print("[Laurimate] Controller running. Listening for user speech...")
         noise_words = set(["for", "the", "a", "an", "to", "in", "of", "and", "or", "uh", "um", "oh", "hmm", "it", "is"])
@@ -2042,39 +2686,102 @@ class LaurimateController(object):
                 wav_bytes = self.listener.utterance_queue.get(timeout=1.0)
             except Queue.Empty:
                 continue
+            try:
+                self._handle_utterance(wav_bytes, noise_words)
+            except Exception as e:
+                print("[Laurimate] Turn error: {}".format(e))
+            finally:
+                # Never stay deaf after a problem (e.g. API timeout)
+                if self.listener.state == STATE_MUTED:
+                    self.listener.set_muted(False)
 
-            # 1. Transcribe audio with Google Cloud STT
-            transcript, lang = transcribe_audio_google(wav_bytes)
+    def _handle_utterance(self, wav_bytes, noise_words):
+        was_interrupt = self.last_interrupted
+        self.last_interrupted = False
 
-            if not transcript or transcript.lower().strip() in noise_words:
-                print("[Laurimate] No meaningful speech detected in utterance ('{}').".format(transcript))
-                set_no_speech(self.tablet)
-                time.sleep(1.0)
-                if not self.session_active:
-                    set_welcome(self.tablet)
-                self.listener.set_muted(False)
-                continue
+        transcript, lang = transcribe_audio_google(wav_bytes)
+        if not transcript or transcript.lower().strip() in noise_words:
+            print("[Laurimate] No meaningful speech detected ('{}').".format(transcript))
+            set_no_speech(self.tablet)
+            time.sleep(1.0)
+            if not self.session_active:
+                set_welcome(self.tablet)
+            self.listener.set_muted(False)
+            return
 
-            # 2. Show user question on tablet
-            set_transcript(self.tablet, transcript)
+        cmd, extra = detect_voice_command(transcript, was_interrupt=was_interrupt)
+        if was_interrupt and cmd is None and is_echo_of(transcript, self.last_spoken):
+            print("[Laurimate] Ignoring echo of my own words: '{}'".format(transcript))
+            self._on_barge_abort()
+            self.listener.set_muted(False)
+            return
 
-            # 3. Get AI answer using database context + live weather/time
-            answer, source = get_answer_for_question(transcript, lang)
+        if cmd == "ask":
+            print("[Laurimate] '{}' -> new question: '{}'".format(transcript, extra))
+            transcript = extra
+            cmd = None
 
-            # 4. Select gesture & respond (unmutes into smart barge-in mode while speaking)
-            gesture = self.select_gesture(transcript)
-            self.speak_and_show(transcript, answer, lang, source, gesture)
+        set_transcript(self.tablet, transcript)
+        if cmd:
+            print("[Laurimate] Voice command: {} ('{}')".format(cmd, transcript))
+            self.do_command(cmd, lang, transcript)
+            return
+
+        answer, source = get_answer_for_question(transcript, lang)
+        gesture = self.select_gesture(transcript)
+        self.speak_and_show(transcript, answer, lang, source, gesture)
 
 
 # ==================================================================
 # Entrypoint
 # ==================================================================
 
+def _configure_calm_body(motion):
+    """Stops autonomous wandering/drift so Pepper stays calm and only moves with purpose."""
+    try:
+        aw = ALProxy("ALBasicAwareness", PEPPER_IP, PEPPER_PORT)
+        try:
+            aw.setEnabled(False)
+        except Exception:
+            aw.stopAwareness()
+        print("[Laurimate] Basic awareness off (no random head wandering).")
+    except Exception as e:
+        print("[Laurimate] Basic awareness note: {}".format(e))
+    try:
+        am = ALProxy("ALAutonomousMoves", PEPPER_IP, PEPPER_PORT)
+        try:
+            am.setBackgroundStrategy("none")
+        except Exception:
+            pass
+        try:
+            am.setExpressiveListeningEnabled(False)
+        except Exception:
+            pass
+        print("[Laurimate] Autonomous background moves off.")
+    except Exception as e:
+        print("[Laurimate] Autonomous moves note: {}".format(e))
+    try:
+        motion.setBreathEnabled("Body", False)
+    except Exception:
+        pass
+    try:
+        motion.setIdlePostureEnabled("Body", False)
+    except Exception:
+        pass
+    try:
+        motion.setStiffnesses("Head", 1.0)
+        motion.setAngles(["HeadYaw", "HeadPitch"], [0.0, HEAD_NEUTRAL_PITCH], 0.08)
+    except Exception:
+        pass
+
+
 def main():
     global LaurimateAudioInstance
 
     print("==================================================")
-    print(" Laurimate Campus Assistant - Groq & Campus AI")
+    print(" Laurimate Campus Assistant - standalone on Pepper")
+    print(" AI providers: {} | Groq key: {} | Gemini key: {}".format(
+        ",".join(AI_PROVIDER_ORDER), "yes" if GROQ_API_KEY else "NO", "yes" if GEMINI_API_KEY else "NO"))
     print("==================================================")
 
     # 1. Start NAOqi broker
@@ -2084,26 +2791,24 @@ def main():
     motion = ALProxy("ALMotion", PEPPER_IP, PEPPER_PORT)
     try:
         motion.wakeUp()
-        print("[Laurimate] Robot woken up — motors enabled.")
+        print("[Laurimate] Robot woken up - motors enabled.")
     except Exception as e:
         print("[Laurimate] Could not wake robot: {}".format(e))
 
-    # 3. Disable AutonomousLife tablet screensaver hijack, keep natural awareness & speaking movement
+    # 3. Disable AutonomousLife (prevents the screensaver from hiding the tablet UI)
     try:
         auto_life = ALProxy("ALAutonomousLife", PEPPER_IP, PEPPER_PORT)
         if auto_life.getState() != "disabled":
             auto_life.setState("disabled")
-        print("[Laurimate] Autonomous life disabled (prevents Pepper screensaver from hiding tablet UI).")
+        print("[Laurimate] Autonomous life disabled.")
     except Exception as e:
         print("[Laurimate] Autonomous life note: {}".format(e))
 
-    # Stop startapplaunchertablet screensaver daemon if running so it never overrides our webview
     try:
         os.system("pkill -f '[s]tartapplaunchertablet.py' >/dev/null 2>&1")
     except Exception:
         pass
 
-    # Re-ensure robot is standing awake after disabling AutonomousLife
     try:
         motion.wakeUp()
         posture = ALProxy("ALRobotPosture", PEPPER_IP, PEPPER_PORT)
@@ -2111,53 +2816,15 @@ def main():
     except Exception as e:
         print("[Laurimate] Posture note: {}".format(e))
 
-    # Stop ALBasicAwareness from swinging Pepper's head sideways to random room sounds/movements,
-    # and instead run a smooth front-only head controller focused on the people directly in front.
-    try:
-        awareness = ALProxy("ALBasicAwareness", PEPPER_IP, PEPPER_PORT)
-        awareness.stopAwareness()
-        print("[Laurimate] Side-sound head wandering disabled — keeping head focused on front people.")
-    except Exception as e:
-        print("[Laurimate] Basic awareness note: {}".format(e))
-
-    def _front_focused_head_loop():
-        """
-        Keeps Pepper's head looking straight forward (HeadYaw = 0.0) and UP (HeadPitch = -0.35 rad, ~20 deg up)
-        toward the standing person's face without wandering left/right or moving motors during quiet listening.
-        """
-        target_yaw = 0.0
-        target_pitch = -0.35
-        try:
-            motion.setStiffnesses("Head", 0.80)
-            motion.setAngles(["HeadYaw", "HeadPitch"], [target_yaw, target_pitch], 0.14)
-        except Exception:
-            pass
-
-        while True:
-            time.sleep(1.5)
-            if os.path.exists("/tmp/laurimate_kids_webview_v6.flag"):
-                continue
-            try:
-                angles = motion.getAngles(["HeadYaw", "HeadPitch"], True)
-                # If any animation lowered the head or turned it sideways, restore front upward eye contact
-                if abs(angles[0] - target_yaw) > 0.08 or abs(angles[1] - target_pitch) > 0.08:
-                    if not LaurimateAudioInstance or LaurimateAudioInstance.pepper_speaking or LaurimateAudioInstance.muted or abs(angles[1] - target_pitch) > 0.12:
-                        motion.setAngles(["HeadYaw", "HeadPitch"], [target_yaw, target_pitch], 0.12)
-            except Exception:
-                pass
-
-    head_th = threading.Thread(target=_front_focused_head_loop)
-    head_th.daemon = True
-    head_th.start()
+    _configure_calm_body(motion)
 
     try:
         speaking_move = ALProxy("ALSpeakingMovement", PEPPER_IP, PEPPER_PORT)
         speaking_move.setEnabled(True)
-        # Use 'random' mode so Pepper continuously blends smooth BodyTalk gestures between our explicit ^start() hand signs
-        speaking_move.setMode("random")
+        speaking_move.setMode("contextual")
         anim_speech_cfg = ALProxy("ALAnimatedSpeech", PEPPER_IP, PEPPER_PORT)
-        anim_speech_cfg.setBodyLanguageModeFromStr("random")
-        print("[Laurimate] Natural continuous speaking hand movement enabled.")
+        anim_speech_cfg.setBodyLanguageModeFromStr("contextual")
+        print("[Laurimate] Natural speaking gestures enabled.")
     except Exception as e:
         print("[Laurimate] Speaking movement note: {}".format(e))
 
@@ -2253,24 +2920,30 @@ def main():
     except Exception as e:
         print("[Laurimate] Tablet note: {}".format(e))
 
-    # 5. Initialize Smooth Audio VAD Listener
+    # 5. Audio listener
     LaurimateAudioInstance = SmoothAudioListener("LaurimateAudioInstance", tablet)
     LaurimateAudioInstance.start()
 
-    # 6. Initialize Controller
+    # 6. Controller + speaker tracker
     controller = LaurimateController(tablet, LaurimateAudioInstance)
+    memory = None
+    try:
+        memory = ALProxy("ALMemory", PEPPER_IP, PEPPER_PORT)
+    except Exception:
+        pass
+    tracker = SpeakerTracker(motion, memory, LaurimateAudioInstance)
+    controller.tracker = tracker
+    tracker.start()
 
-    # 7. Initial greeting
-    tts = ALProxy("ALTextToSpeech", PEPPER_IP, PEPPER_PORT)
-    anim_player = ALProxy("ALAnimationPlayer", PEPPER_IP, PEPPER_PORT)
-    play_gesture_async(anim_player, GESTURE_WAVE)
-    LaurimateAudioInstance.set_muted(True)
-    tts.say("Hello! I am Laurimate, your campus assistant. How can I help you?")
+    # 7. Greeting
+    play_gesture_async(controller.animation_player, GESTURE_WAVE)
+    controller.say_short("Hello! I am Laurimate, your campus assistant. How can I help you?", "en")
     time.sleep(0.3)
     LaurimateAudioInstance.set_muted(False)
+    LaurimateAudioInstance.end_speaking()
     set_welcome(tablet)
 
-    print("[Laurimate] Listening smoothly. Ready for questions.")
+    print("[Laurimate] Listening. Ready for questions.")
 
     try:
         controller.run_loop()
@@ -2278,6 +2951,7 @@ def main():
         print("\n[Laurimate] Shutting down...")
     finally:
         controller.running = False
+        tracker.stop()
         if LaurimateAudioInstance:
             LaurimateAudioInstance.stop()
         if tablet:
